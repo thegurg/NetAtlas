@@ -299,7 +299,7 @@ Deliverables implemented:
 - Service observations persisted in the existing `services` table and shown by
   `discover` and `device`.
 - CLI flags `--no-mdns`, `--no-ssdp`, `--no-netbios`, `--no-services`, `--no-http-tls`,
-  and `--mdns-window-ms`.
+  `--mdns-window-ms`, and `--tls-window-ms`.
 - Deterministic parser, inference, identity, storage, and aggregation tests.
 
 Phase 2 limitations: no SSH host keys; TLS certificate fingerprints link only

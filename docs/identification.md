@@ -218,8 +218,9 @@ Full rules are in `docs/data-model.md` section 3. Key points:
 - Locally administered MACs are weak identity evidence and never OUI evidence.
 - SSH host keys are reserved identifier kinds but are not captured. A TLS certificate
   SHA-256 fingerprint is stored as a `tls_certificate` identifier and links devices within
-  a 14-day window only when the certificate is not self-signed and carries a specific
-  subject. Self-signed or generic certificates are recorded but never merge devices.
+  a 14-day window (configurable with `--tls-window-ms`) only when the certificate is not
+  self-signed and carries a specific subject. Self-signed or generic certificates are
+  recorded but never merge devices.
 
 ## 7. Unknown reasons
 

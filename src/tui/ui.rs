@@ -331,6 +331,16 @@ fn draw_device_detail(frame: &mut Frame, app: &App, area: Rect) {
                 id.source.as_str(),
                 id.confidence.as_str()
             )));
+            if id.kind == crate::domain::IdentifierKind::TlsCertificate {
+                lines.push(Line::from(format!(
+                    "      port={} subject={} issuer={} self_signed={} merge_eligible={}",
+                    json_detail(&id.details, "port"),
+                    json_detail(&id.details, "subject"),
+                    json_detail(&id.details, "issuer"),
+                    json_detail(&id.details, "self_signed"),
+                    json_detail(&id.details, "merge_eligible"),
+                )));
+            }
         }
         lines.push(Line::from(""));
         lines.push(Line::from(format!(
@@ -360,6 +370,18 @@ fn draw_device_detail(frame: &mut Frame, app: &App, area: Rect) {
                     svc.product.as_deref().unwrap_or("-"),
                     svc.version.as_deref().unwrap_or("-"),
                 )));
+                if let Some(tls) = &svc.tls {
+                    lines.push(Line::from(format!(
+                        "      tls {} alpn={} subject={} issuer={} self_signed={}",
+                        tls.version.as_deref().unwrap_or("-"),
+                        tls.alpn.as_deref().unwrap_or("-"),
+                        tls.subject.as_deref().unwrap_or("-"),
+                        tls.issuer.as_deref().unwrap_or("-"),
+                        tls.self_signed
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                    )));
+                }
             }
         }
     } else {
@@ -844,5 +866,13 @@ fn value_brief(v: &serde_json::Value) -> String {
                 s
             }
         }
+    }
+}
+
+fn json_detail(details: &serde_json::Value, key: &str) -> String {
+    match details.get(key) {
+        Some(serde_json::Value::String(value)) => value.clone(),
+        Some(serde_json::Value::Null) | None => "-".to_string(),
+        Some(value) => value.to_string(),
     }
 }

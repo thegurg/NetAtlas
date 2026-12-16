@@ -168,6 +168,9 @@ struct DiscoverArgs {
     /// mDNS browse window in milliseconds.
     #[arg(long, value_name = "MS")]
     mdns_window_ms: Option<u64>,
+    /// TLS certificate identifier window in milliseconds.
+    #[arg(long, value_name = "MS")]
+    tls_window_ms: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -1242,6 +1245,9 @@ fn discover_args_to_options(
     if let Some(window) = args.mdns_window_ms {
         options.mdns_window_ms = window;
     }
+    if let Some(window) = args.tls_window_ms {
+        options.tls_window_ms = window;
+    }
     options.enable_icmp = !args.no_icmp;
     options.enable_tcp = !args.no_tcp;
     options.enable_dns = !args.no_dns;
@@ -2294,6 +2300,22 @@ fn print_services(services: &[crate::domain::ServiceRecord]) {
         ],
         rows,
     );
+    for service in services {
+        if let Some(tls) = &service.tls {
+            println!(
+                "  tls {}:{}  version={}  alpn={}  subject={}  issuer={}  self_signed={}",
+                service.ip,
+                service.port,
+                tls.version.as_deref().unwrap_or("-"),
+                tls.alpn.as_deref().unwrap_or("-"),
+                tls.subject.as_deref().unwrap_or("-"),
+                tls.issuer.as_deref().unwrap_or("-"),
+                tls.self_signed
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+            );
+        }
+    }
 }
 
 fn inference_map(scan: &ScanResult) -> HashMap<(Uuid, Property), &InferenceRecord> {
@@ -2679,6 +2701,21 @@ fn print_device(detail: &DeviceDetail) {
             &["KIND", "VALUE", "SOURCE", "CONFIDENCE", "LAST SEEN"],
             rows,
         );
+        for identifier in detail
+            .identifiers
+            .iter()
+            .filter(|identifier| identifier.kind == crate::domain::IdentifierKind::TlsCertificate)
+        {
+            println!(
+                "  cert {:.16}  port={}  subject={}  issuer={}  self_signed={}  merge_eligible={}",
+                identifier.value,
+                json_field(&identifier.details, "port"),
+                json_field(&identifier.details, "subject"),
+                json_field(&identifier.details, "issuer"),
+                json_field(&identifier.details, "self_signed"),
+                json_field(&identifier.details, "merge_eligible"),
+            );
+        }
     }
 
     if !detail.evidence.is_empty() {
@@ -2806,6 +2843,14 @@ fn display_json(value: &Value) -> String {
     match value {
         Value::String(value) => value.clone(),
         other => other.to_string(),
+    }
+}
+
+fn json_field(details: &Value, key: &str) -> String {
+    match details.get(key) {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Null) | None => "-".to_string(),
+        Some(value) => value.to_string(),
     }
 }
 

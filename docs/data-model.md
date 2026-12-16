@@ -753,7 +753,7 @@ Freshness windows used by identification:
 | Hostname | 7 days (marked stale sooner if contradicted) |
 | NetBIOS name | 7 days |
 | UPnP UDN / mDNS instance / host key | 30 days |
-| TLS certificate fingerprint | 14 days (only non-self-signed, specific certificates link) |
+| TLS certificate fingerprint | 14 days (only non-self-signed, specific certificates link; overridable with `--tls-window-ms`) |
 | Service banner | 24 hours |
 | mDNS / UPnP description fields | 30 days |
 | Inventory stale display | 24 hours (overridable with `--stale-after-ms`) |

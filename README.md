@@ -93,7 +93,8 @@ The current provider set uses these sources:
 
 Each provider can be disabled with `--no-icmp`, `--no-tcp`, `--no-dns`, `--no-mdns`,
 `--no-ssdp`, `--no-netbios`, `--no-services`, or `--no-http-tls`. Scans are explicit in
-scope, bounded by `--max-hosts` and `--concurrency`, and cancellable with Ctrl-C. A
+scope, bounded by `--max-hosts` and `--concurrency`, and cancellable with Ctrl-C. The TLS
+certificate linking window defaults to 14 days and is set with `--tls-window-ms`. A
 provider failure is recorded and does not erase other results; the session becomes
 `partial`.
 

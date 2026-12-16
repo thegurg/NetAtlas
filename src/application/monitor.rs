@@ -239,6 +239,8 @@ pub async fn run_scan_once(
         "mdns_window_ms": options.mdns_window_ms,
         "concurrency": options.concurrency,
         "max_hosts": options.max_hosts,
+        "mac_window_ms": options.mac_window_ms,
+        "tls_window_ms": options.tls_window_ms,
     });
 
     store.insert_monitor_run(

@@ -114,6 +114,23 @@ fn invalid_mac_is_a_usage_error() {
 }
 
 #[test]
+fn invalid_tls_window_is_a_usage_error() {
+    let (_dir, mut command, _db) = command();
+    let output = command
+        .args([
+            "discover",
+            "--target",
+            "127.0.0.1/32",
+            "--tls-window-ms",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("tls_window_ms"));
+}
+
+#[test]
 fn oui_status_reports_the_embedded_source() {
     let (_dir, mut command, _db) = command();
     let output = command.args(["oui", "status", "--json"]).output().unwrap();

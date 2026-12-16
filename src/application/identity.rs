@@ -41,6 +41,22 @@ pub const DEFAULT_STRONG_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 /// Shorter than the UDN/mDNS window because certificates rotate.
 pub const DEFAULT_TLS_CERT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
 
+/// Freshness windows used when matching observations to stored devices.
+#[derive(Debug, Clone, Copy)]
+pub struct IdentityWindows {
+    pub mac_ms: i64,
+    pub tls_certificate_ms: i64,
+}
+
+impl Default for IdentityWindows {
+    fn default() -> Self {
+        Self {
+            mac_ms: DEFAULT_MAC_WINDOW_MS,
+            tls_certificate_ms: DEFAULT_TLS_CERT_WINDOW_MS,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IdentityResolution {
     pub devices: Vec<ResolvedDevice>,
@@ -49,12 +65,30 @@ pub struct IdentityResolution {
     pub reuse_probes: Vec<(Uuid, HostProbe)>,
 }
 
-/// Resolve observed hosts into logical devices.
+/// Resolve observed hosts into logical devices using default windows.
 pub fn resolve(
     hosts: &[HostObservation],
     existing: &[ExistingDevice],
     now_ms: i64,
     mac_window_ms: i64,
+) -> IdentityResolution {
+    resolve_with_windows(
+        hosts,
+        existing,
+        now_ms,
+        IdentityWindows {
+            mac_ms: mac_window_ms,
+            ..IdentityWindows::default()
+        },
+    )
+}
+
+/// Resolve observed hosts into logical devices with explicit freshness windows.
+pub fn resolve_with_windows(
+    hosts: &[HostObservation],
+    existing: &[ExistingDevice],
+    now_ms: i64,
+    windows: IdentityWindows,
 ) -> IdentityResolution {
     let existing_by_id: HashMap<Uuid, &ExistingDevice> =
         existing.iter().map(|device| (device.id, device)).collect();
@@ -69,7 +103,7 @@ pub fn resolve(
             host,
             existing,
             now_ms,
-            mac_window_ms,
+            windows,
             &strong_to_device,
             &mac_to_device,
             &mut links,
@@ -116,7 +150,7 @@ fn select_device(
     host: &HostObservation,
     existing: &[ExistingDevice],
     now_ms: i64,
-    mac_window_ms: i64,
+    windows: IdentityWindows,
     strong_to_device: &HashMap<(IdentifierKind, String), Uuid>,
     mac_to_device: &HashMap<MacAddress, Uuid>,
     links: &mut Vec<IdentityLink>,
@@ -153,7 +187,7 @@ fn select_device(
                         .tls_certificates
                         .iter()
                         .any(|(candidate, last_seen)| {
-                            candidate == value && *last_seen >= now_ms - DEFAULT_TLS_CERT_WINDOW_MS
+                            candidate == value && *last_seen >= now_ms - windows.tls_certificate_ms
                         })
                 }
                 _ => false,
@@ -188,7 +222,7 @@ fn select_device(
             for device in existing.iter().filter(|device| {
                 device.id != chosen
                     && device.macs.iter().any(|(candidate, last_seen)| {
-                        *candidate == mac && *last_seen >= now_ms - mac_window_ms
+                        *candidate == mac && *last_seen >= now_ms - windows.mac_ms
                     })
             }) {
                 links.push(uncertain_link(
@@ -217,7 +251,7 @@ fn select_device(
         .iter()
         .filter(|device| {
             device.macs.iter().any(|(candidate, last_seen)| {
-                *candidate == mac && *last_seen >= now_ms - mac_window_ms
+                *candidate == mac && *last_seen >= now_ms - windows.mac_ms
             })
         })
         .collect();
@@ -1207,6 +1241,39 @@ mod tests {
             super::DEFAULT_MAC_WINDOW_MS,
         );
         assert_ne!(resolved.devices[0].id, previous.id);
+    }
+
+    #[test]
+    fn configured_tls_window_controls_linking() {
+        let sha256 = fingerprint("55");
+        let mut previous = existing("00:11:22:33:44:55", "192.168.1.10");
+        previous.tls_certificates.push((sha256.clone(), 900));
+        let observation = with_probe(
+            host("192.168.1.11", None),
+            tls_probe("192.168.1.11", &sha256, false, Some("Example Devices")),
+        );
+
+        let linked = super::resolve_with_windows(
+            std::slice::from_ref(&observation),
+            std::slice::from_ref(&previous),
+            2_000,
+            super::IdentityWindows {
+                mac_ms: super::DEFAULT_MAC_WINDOW_MS,
+                tls_certificate_ms: super::DEFAULT_TLS_CERT_WINDOW_MS,
+            },
+        );
+        assert_eq!(linked.devices[0].id, previous.id);
+
+        let expired = super::resolve_with_windows(
+            &[observation],
+            std::slice::from_ref(&previous),
+            2_000,
+            super::IdentityWindows {
+                mac_ms: super::DEFAULT_MAC_WINDOW_MS,
+                tls_certificate_ms: 500,
+            },
+        );
+        assert_ne!(expired.devices[0].id, previous.id);
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub struct ScanOptions {
     pub concurrency: usize,
     pub max_hosts: usize,
     pub mac_window_ms: i64,
+    pub tls_window_ms: i64,
 }
 
 impl ScanOptions {
@@ -71,6 +72,7 @@ impl ScanOptions {
             concurrency: config.concurrency,
             max_hosts: config.max_hosts,
             mac_window_ms: DEFAULT_MAC_WINDOW_MS,
+            tls_window_ms: identity::DEFAULT_TLS_CERT_WINDOW_MS,
         }
     }
 
@@ -89,6 +91,9 @@ impl ScanOptions {
         }
         if !(500..=30_000).contains(&self.mdns_window_ms) {
             bail!("mdns_window_ms must be between 500 and 30000");
+        }
+        if !(60_000..=365 * 24 * 60 * 60 * 1_000).contains(&self.tls_window_ms) {
+            bail!("tls_window_ms must be between 60000 and 31536000000");
         }
         if !self.enable_icmp
             && !self.enable_tcp
@@ -684,7 +689,15 @@ pub async fn run_scan(
     let existing = store
         .load_existing_devices(started_at_ms, options.mac_window_ms)
         .context("loading stored devices for identity resolution")?;
-    let resolved = identity::resolve(&hosts, &existing, started_at_ms, options.mac_window_ms);
+    let resolved = identity::resolve_with_windows(
+        &hosts,
+        &existing,
+        started_at_ms,
+        identity::IdentityWindows {
+            mac_ms: options.mac_window_ms,
+            tls_certificate_ms: options.tls_window_ms,
+        },
+    );
 
     let oui_entries = store.oui_entries().context("loading OUI prefixes")?;
     let oui_version = store
