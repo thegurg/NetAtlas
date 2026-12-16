@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Tab
 
 use crate::domain::InferenceStatus;
 
-use super::app::{App, InputMode, View};
+use super::app::{App, InputMode, PromptPurpose, View};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -30,6 +30,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         View::Routes => draw_routes(frame, app, chunks[1]),
         View::Monitoring => draw_monitoring(frame, app, chunks[1]),
         View::History => draw_history(frame, app, chunks[1]),
+        View::Transfer => draw_transfer(frame, app, chunks[1]),
     }
     draw_status(frame, app, chunks[2]);
 }
@@ -49,17 +50,43 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         InputMode::Filter => {
             "Type to filter devices | Enter/Esc: apply & exit filter | Backspace: delete"
         }
+        InputMode::Prompt(PromptPurpose::DnsQuery) => {
+            "Type a DNS name | Enter: resolve | Esc: cancel"
+        }
+        InputMode::Prompt(PromptPurpose::RouteTarget) => {
+            "Type an IP or hostname | Enter: trace route | Esc: cancel"
+        }
+        InputMode::Prompt(PromptPurpose::ExportPath) => {
+            "Edit the export path | Enter: write JSON export | Esc: cancel"
+        }
+        InputMode::Prompt(PromptPurpose::ImportPath) => {
+            "Edit the import path | Enter: dry-run preview | Esc: cancel"
+        }
         InputMode::Normal => {
-            "q quit | r refresh | Tab/1-8 views | / filter | s stale-only | ↑↓/jk/Pg select/scroll | Enter detail | Esc back"
+            "q quit | r refresh | Tab/1-8 views | / filter | o sort | s stale | d scan | m monitor | n dns | t route | x cancel | ↑↓/jk/Pg scroll | Enter detail | Esc back"
         }
     };
-    let status_line = if app.input_mode == InputMode::Filter {
-        format!("Filter: {}▌", app.device_filter)
+    let status_line = match app.input_mode {
+        InputMode::Filter => format!("Filter: {}▌", app.filter),
+        InputMode::Prompt(PromptPurpose::DnsQuery) => format!("DNS name: {}▌", app.prompt_buffer),
+        InputMode::Prompt(PromptPurpose::RouteTarget) => {
+            format!("Route target: {}▌", app.prompt_buffer)
+        }
+        InputMode::Prompt(PromptPurpose::ExportPath) => {
+            format!("Export path: {}▌", app.prompt_buffer)
+        }
+        InputMode::Prompt(PromptPurpose::ImportPath) => {
+            format!("Import path: {}▌", app.prompt_buffer)
+        }
+        InputMode::Normal => app.status.clone(),
+    };
+    let status_style = if app.running_action.is_some() {
+        Style::default().add_modifier(Modifier::BOLD)
     } else {
-        app.status.clone()
+        Style::default()
     };
     let text = vec![
-        Line::from(status_line),
+        Line::from(Span::styled(status_line, status_style)),
         Line::from(Span::styled(
             help,
             Style::default().add_modifier(Modifier::DIM),
@@ -104,9 +131,10 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
         Line::from(format!(
-            "Device filter: '{}'{}",
-            app.device_filter,
-            if app.stale_only { " (stale only)" } else { "" }
+            "List filter: '{}'{} | sort: {}",
+            app.filter,
+            if app.stale_only { " (stale only)" } else { "" },
+            app.sort_order.as_str()
         )),
         Line::from(
             "Data is read from local DB/services. Stale is not 'offline'; unknown is valid.",
@@ -140,7 +168,7 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Devices (filtered)"),
+            .title(format!("Devices{}", app.list_hint())),
     );
     frame.render_widget(right, cols[1]);
 }
@@ -469,7 +497,7 @@ fn draw_dns(frame: &mut Frame, app: &App, area: Rect) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("DNS History (recent)"),
+            .title(format!("DNS History (recent){}", app.list_hint())),
     );
     frame.render_widget(table, area);
 }
@@ -532,11 +560,10 @@ fn draw_routes(frame: &mut Frame, app: &App, area: Rect) {
         )
     }
     .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Route History (recent) — timeouts are measurements, not proof of broken route"),
-    );
+    .block(Block::default().borders(Borders::ALL).title(format!(
+        "Route History (recent){} — timeouts are measurements, not proof of broken route",
+        app.list_hint()
+    )));
     frame.render_widget(table, area);
 }
 
@@ -596,7 +623,7 @@ fn draw_monitoring(frame: &mut Frame, app: &App, area: Rect) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Monitor Runs (recent)"),
+            .title(format!("Monitor Runs (recent){}", app.list_hint())),
     );
     frame.render_widget(runs_table, rows_layout[0]);
 
@@ -647,11 +674,10 @@ fn draw_monitoring(frame: &mut Frame, app: &App, area: Rect) {
         Row::new(vec!["Observed", "Severity", "Kind", "Subject", "Message"])
             .style(Style::default().add_modifier(Modifier::BOLD)),
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Network Events (recent) — change/not-observed are evidence-based"),
-    );
+    .block(Block::default().borders(Borders::ALL).title(format!(
+        "Network Events (recent){} — change/not-observed are evidence-based",
+        app.list_hint()
+    )));
     frame.render_widget(events_table, rows_layout[1]);
 }
 
@@ -701,6 +727,76 @@ fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
             Block::default()
                 .borders(Borders::ALL)
                 .title("History / Changes (latest comparable sessions, ↑↓ scroll)"),
+        )
+        .wrap(Wrap { trim: false })
+        .scroll((app.scroll, 0));
+    frame.render_widget(p, area);
+}
+
+fn draw_transfer(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        Line::from(format!(
+            "Full merge: {} (f toggles; changing it clears the preview)",
+            if app.import_full { "on" } else { "off" }
+        )),
+        Line::from(format!("Status: {}", app.transfer_message)),
+        Line::from(""),
+        Line::from("Keys: e export to path | i import preview | f full-merge | a apply preview"),
+        Line::from(""),
+    ];
+
+    if let Some(preview) = &app.import_preview {
+        let report = &preview.report;
+        lines.push(Line::from(format!(
+            "Preview: {} (schema {}, dry-run: {})",
+            preview.path.display(),
+            report.schema_version,
+            report.dry_run
+        )));
+        for (label, section) in [
+            ("DNS", &report.dns),
+            ("Routes", &report.routes),
+            ("Sessions", &report.sessions),
+            ("Devices", &report.devices),
+        ] {
+            lines.push(Line::from(format!(
+                "  {label}: total {} | imported {} | skipped {} | conflicts {} | unsupported {}",
+                section.total,
+                section.imported,
+                section.skipped_existing,
+                section.conflicts,
+                section.unsupported
+            )));
+        }
+        if report.conflicts.is_empty() {
+            lines.push(Line::from("  No conflicts."));
+        } else {
+            lines.push(Line::from(format!(
+                "  Conflicts: {} (nothing conflicting is overwritten)",
+                report.conflicts.len()
+            )));
+            for conflict in report.conflicts.iter().take(20) {
+                lines.push(Line::from(format!(
+                    "    - {} {}: {}",
+                    conflict.kind, conflict.id, conflict.message
+                )));
+            }
+            if report.conflicts.len() > 20 {
+                lines.push(Line::from("    …"));
+            }
+        }
+        for note in &report.notes {
+            lines.push(Line::from(format!("  note: {note}")));
+        }
+    } else {
+        lines.push(Line::from("No import preview yet."));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Transfer (import/export, ↑↓ scroll)"),
         )
         .wrap(Wrap { trim: false })
         .scroll((app.scroll, 0));

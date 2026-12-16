@@ -1,6 +1,7 @@
 //! Concrete I/O adapters.
 
 pub mod dns;
+pub mod http_tls_probe;
 pub mod icmp;
 pub mod mdns;
 pub mod netbios;

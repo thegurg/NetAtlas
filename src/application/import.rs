@@ -59,6 +59,13 @@ pub struct Conflict {
     pub message: String,
 }
 
+impl ImportReport {
+    /// Records that were imported (or, for a dry run, would be imported).
+    pub fn imported_total(&self) -> usize {
+        self.dns.imported + self.routes.imported + self.sessions.imported + self.devices.imported
+    }
+}
+
 pub fn load_export(path: &Path) -> Result<JsonExport, ImportError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
@@ -147,32 +154,61 @@ pub fn import_json(
         }
     }
 
-    // Sessions/devices: report merge status based on full_merge flag.
+    // Sessions/devices: merged conflict-aware only with full_merge.
     if full_merge {
-        // With --full, sessions and devices are opt-in for conflict-aware merging.
         report.sessions.total = export.sessions.len();
-        report.sessions.unsupported = export.sessions.len();
-        if !export.sessions.is_empty() {
-            report.notes.push(format!(
-                "{} session record(s) with snapshots; use  for conflict-aware merging.",
-                export.sessions.len()
-            ));
+        for session_export in &export.sessions {
+            let outcome = store.import_session_bundle(
+                &session_export.session,
+                &session_export.snapshots,
+                dry_run,
+            )?;
+            if outcome.inserted || outcome.merged > 0 {
+                report.sessions.imported += 1;
+            }
+            report.sessions.skipped_existing += outcome.skipped_existing;
+            report.sessions.conflicts += outcome.conflicts.len();
+            for conflict in outcome.conflicts {
+                report.conflicts.push(Conflict {
+                    kind: conflict.kind.to_string(),
+                    id: conflict.id,
+                    message: conflict.message,
+                });
+            }
         }
+
         report.devices.total = export.devices.len();
-        report.devices.unsupported = export.devices.len();
-        if !export.devices.is_empty() {
-            report.notes.push(format!(
-                "{} device record(s); use  for conflict-aware merging.",
-                export.devices.len()
-            ));
+        for device_export in &export.devices {
+            let Some(detail) = &device_export.detail else {
+                // Summary-only entries have no identity graph to merge.
+                report.devices.unsupported += 1;
+                continue;
+            };
+            let outcome = store.import_device_bundle(detail, dry_run)?;
+            if outcome.inserted || outcome.merged > 0 {
+                report.devices.imported += 1;
+            }
+            report.devices.skipped_existing += outcome.skipped_existing;
+            report.devices.conflicts += outcome.conflicts.len();
+            for conflict in outcome.conflicts {
+                report.conflicts.push(Conflict {
+                    kind: conflict.kind.to_string(),
+                    id: conflict.id,
+                    message: conflict.message,
+                });
+            }
         }
+        report.notes.push(
+            "Full merge: sessions and devices matched by stable ID; differing content is reported as a conflict and never overwritten."
+                .to_string(),
+        );
     } else {
         // Default (previous behaviour): sessions/devices not merged automatically
         report.sessions.total = export.sessions.len();
         report.sessions.unsupported = export.sessions.len();
         if !export.sessions.is_empty() {
             report.notes.push(format!(
-                "{} session record(s) with snapshots were not imported automatically; session/device identity merge requires conflict-aware handling.",
+                "{} session record(s) with snapshots were not imported automatically; rerun with `--full` for conflict-aware merging.",
                 export.sessions.len()
             ));
         }
@@ -180,7 +216,7 @@ pub fn import_json(
         report.devices.unsupported = export.devices.len();
         if !export.devices.is_empty() {
             report.notes.push(format!(
-                "{} device record(s) were not imported automatically; device/identifier/evidence merge requires conflict-aware handling.",
+                "{} device record(s) were not imported automatically; rerun with `--full` for conflict-aware merging.",
                 export.devices.len()
             ));
         }
@@ -207,6 +243,21 @@ pub fn import_json(
             }
             report.routes.imported = routes_to_import.len();
         }
+        let total =
+            report.dns.total + report.routes.total + report.sessions.total + report.devices.total;
+        let imported = report.dns.imported
+            + report.routes.imported
+            + report.sessions.imported
+            + report.devices.imported;
+        store.record_import_report(
+            crate::domain::ids::new_id(),
+            false,
+            report.schema_version,
+            total,
+            imported,
+            report.conflicts.len(),
+            &report.notes,
+        )?;
     }
 
     Ok(report)
@@ -384,5 +435,107 @@ mod tests {
         export::write_json(&path, &export).unwrap();
         let loaded = load_export(&path).unwrap();
         assert_eq!(loaded.schema_version, EXPORT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn full_merge_imports_sessions_and_devices() {
+        use crate::domain::{
+            Confidence, DeviceDetail, DeviceSummary, Freshness, IdentifierKind, IdentifierRecord,
+            InferenceStatus, InferenceView, Source, UnknownReason,
+        };
+
+        fn unknown_view() -> InferenceView {
+            InferenceView {
+                value: None,
+                confidence: Confidence::Unknown,
+                status: InferenceStatus::Unknown,
+                unknown_reason: Some(UnknownReason::NoEvidence),
+                rationale: "no evidence in test fixture".into(),
+            }
+        }
+
+        let mut source = Store::open_in_memory().unwrap();
+        let session = crate::application::model::SessionRecord {
+            id: new_id(),
+            scope: crate::application::model::ScanScope {
+                interface: Some("eth0".into()),
+                target: Some("192.168.1.0/24".into()),
+                candidate_count: 256,
+                discovered_count: 1,
+            },
+            methods: vec![],
+            started_at_ms: 1_000,
+            finished_at_ms: Some(2_000),
+            status: crate::application::model::SessionStatus::Completed,
+            errors: vec![],
+            device_count: 1,
+        };
+        let snapshot = crate::domain::DeviceSessionSnapshot {
+            session_id: session.id,
+            device_id: new_id(),
+            first_seen_ms: 1_000,
+            last_seen_ms: 2_000,
+            ips: vec!["192.168.1.10".into()],
+            macs: vec![],
+            hostnames: vec![],
+            inferences: vec![],
+        };
+        source
+            .import_session_bundle(&session, std::slice::from_ref(&snapshot), false)
+            .unwrap();
+
+        // Give the device an identity record so the device section has work to do.
+        let device_id = snapshot.device_id;
+        source
+            .import_device_bundle(
+                &DeviceDetail {
+                    summary: DeviceSummary {
+                        id: device_id,
+                        label: None,
+                        ips: vec!["192.168.1.10".into()],
+                        macs: vec![],
+                        hostnames: vec![],
+                        manufacturer: unknown_view(),
+                        category: unknown_view(),
+                        os: unknown_view(),
+                        model: unknown_view(),
+                        first_seen_ms: 1_000,
+                        last_seen_ms: 2_000,
+                        last_session_id: Some(session.id),
+                        freshness: Freshness::new(2_000, 2_000, 60_000),
+                    },
+                    identifiers: vec![IdentifierRecord {
+                        id: new_id(),
+                        device_id,
+                        kind: IdentifierKind::Ip,
+                        value: "192.168.1.10".into(),
+                        normalized: "192.168.1.10".into(),
+                        source: Source::NeighborTable,
+                        first_seen_ms: 1_000,
+                        last_seen_ms: 2_000,
+                        confidence: Confidence::High,
+                        details: serde_json::json!({}),
+                    }],
+                    evidence: vec![],
+                    observations: vec![],
+                    inferences: vec![],
+                    links: vec![],
+                    services: vec![],
+                },
+                false,
+            )
+            .unwrap();
+
+        let export = export::export_json(&source).unwrap();
+        assert_eq!(export.sessions.len(), 1);
+        assert_eq!(export.devices.len(), 1);
+
+        let mut target = Store::open_in_memory().unwrap();
+        let report = import_json(&mut target, export, false, true).unwrap();
+        assert_eq!(report.sessions.imported, 1);
+        assert_eq!(report.devices.imported, 1);
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!(target.list_sessions().unwrap().len(), 1);
+        assert_eq!(target.list_devices(None).unwrap().len(), 1);
     }
 }

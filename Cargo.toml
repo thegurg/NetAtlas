@@ -5,6 +5,14 @@ edition = "2024"
 rust-version = "1.89"
 description = "Linux-first network discovery, identification, and diagnostics"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/thegurg/NetAtlas"
+readme = "README.md"
+keywords = ["network", "discovery", "lan", "inventory", "tui"]
+categories = ["command-line-utilities", "network-programming"]
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -25,9 +33,11 @@ surge-ping = "0.9.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7.20"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml = "1.2.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+x509-parser = "0.18.1"
 uuid = { version = "1.29.2", features = ["serde", "v7"] }
 mdns-sd = "0.21.7"
 roxmltree = "0.21.2"
@@ -37,4 +47,5 @@ ratatui = "0.30.2"
 [dev-dependencies]
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
+rcgen = "0.14.12"
 tempfile = "3.27.0"

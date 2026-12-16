@@ -8,6 +8,8 @@ use crate::domain::NetworkContext;
 use crate::domain::{DeviceDetail, DeviceSummary, DnsMeasurement, RouteRun};
 use crate::infrastructure::storage::{MonitorRunRow, NetworkEventRow};
 
+use super::app::ActionKind;
+
 #[derive(Debug)]
 pub enum AppEvent {
     Input(KeyEvent),
@@ -22,4 +24,24 @@ pub enum AppEvent {
     NetworkEventsLoaded(Result<Vec<NetworkEventRow>, String>),
     MapLoaded(Box<Result<SegmentMap, String>>),
     ChangesLoaded(Box<Result<Option<ChangeReport>, String>>),
+    /// A dry-run import finished; carries path, report, and merge mode.
+    ImportPreviewLoaded(
+        Box<
+            Result<
+                (
+                    std::path::PathBuf,
+                    crate::application::import::ImportReport,
+                    bool,
+                ),
+                String,
+            >,
+        >,
+    ),
+    /// A background action (scan, DNS query, route trace, monitor scan) ended.
+    ActionFinished {
+        kind: ActionKind,
+        result: Result<String, String>,
+    },
+    /// A non-action message for the status line.
+    Notice(String),
 }

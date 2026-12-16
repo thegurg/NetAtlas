@@ -38,9 +38,10 @@ pub use network::{
     NetworkSegment, RouteInfo,
 };
 pub use observation::{
-    HostObservation, HostProbe, HostnameObservation, MdnsServiceObservation, NetbiosObservation,
-    ObservationKind, ObservationRecord, ProtocolObservation, ServiceObservation, Source,
-    SubjectType, TcpProbe, TcpProbeOutcome, UpnpObservation,
+    HostObservation, HostProbe, HostnameObservation, HttpObservation, MdnsServiceObservation,
+    NetbiosObservation, ObservationKind, ObservationRecord, ProtocolObservation,
+    ServiceObservation, Source, SubjectType, TcpProbe, TcpProbeOutcome, TlsObservation,
+    UpnpObservation,
 };
 pub use route::{
     RouteComparison, RouteHop, RouteProbeMethod, RouteProbeOutcome, RouteRun, RouteRunStatus,

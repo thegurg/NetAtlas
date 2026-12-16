@@ -233,6 +233,7 @@ pub async fn run_scan_once(
         "enable_ssdp": options.enable_ssdp,
         "enable_netbios": options.enable_netbios,
         "enable_services": options.enable_services,
+        "enable_http_tls": options.enable_http_tls,
         "timeout_ms": options.timeout_ms,
         "dns_timeout_ms": options.dns_timeout_ms,
         "mdns_window_ms": options.mdns_window_ms,

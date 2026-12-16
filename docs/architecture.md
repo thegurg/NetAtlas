@@ -1,13 +1,13 @@
 # NetAtlas architecture
 
-Status: Phase 5 complete, Phase 6 in progress, Phase 7 (TUI) started (inventory snapshots,
-history, change detection, segment grouping, filtering, freshness, raw DNS queries,
-resolver comparison, DNS measurement history, route trace/history/compare, JSON/CSV export,
-SQLite backup/restore/integrity, measurement import, scan monitoring, and initial
-interactive TUI). Validated transactional identity-graph import, richer scheduled/DNS
-monitoring automation, full TUI feature coverage, and cryptographic DNSSEC validation are
-not implemented. Later-phase modules are described where they affect the current
-boundaries, but they do not exist yet.
+Status: Phases 0-7 implemented on Linux (inventory snapshots, history, change detection,
+segment grouping, filtering, freshness, raw DNS queries, resolver comparison, DNS
+measurement history, route trace/history/compare, JSON/CSV export, SQLite
+backup/restore/integrity, measurement import by default plus conflict-aware
+session/device import with `--full`, scan monitoring, and an interactive TUI with
+in-app actions). Cryptographic DNSSEC validation, scheduled DNS monitoring, a TUI
+settings screen, and IPv6 route tracing are not implemented. Later-phase modules are
+described where they affect the current boundaries, but they do not exist yet.
 
 ## 1. Goals and non-goals
 
@@ -119,15 +119,15 @@ src/
     ssdp.rs               SSDP M-SEARCH plus bounded UPnP description fetch
     netbios.rs            wildcard NBSTAT name-table queries
     service_probe.rs      bounded HTTP/SSH/FTP/SMTP banner probes
+    http_tls_probe.rs     bounded HTTP HEAD and TLS certificate evidence
     oui.rs                IEEE registry parser, embedded snapshot, lookup
     storage/              SQLite store, migrations, repositories
   cli/                    clap definitions, handlers, table/JSON output
 ```
 
-`application/monitor.rs`, `application/export.rs`, and `tui/` are present for current
-slices. Full conflict-aware identity import, richer scheduled/DNS monitoring automation,
-and complete TUI workflows remain planned/in progress. They are not created as empty
-placeholders.
+`application/monitor.rs`, `application/export.rs`, `application/import.rs`, and `tui/`
+are present for current slices. Scheduled/DNS monitoring automation and a TUI settings
+screen remain planned. They are not created as empty placeholders.
 
 Feature modules (`discovery`, `identification`, `lan`, `dns`, `route`, `monitoring`)
 are realized as application services plus infrastructure adapters, not as separate
@@ -200,6 +200,7 @@ mdns::discover(&service_types, window, &cancel).await
 ssdp::discover(&addresses, timeout, &cancel).await
 netbios::query_hosts(&addresses, timeout, concurrency, &cancel).await
 service_probe::probe_hosts(&addresses, ports, timeout, concurrency, &cancel).await
+http_tls_probe::probe_hosts(&addresses, ports, timeout, concurrency, &cancel).await
 netlink::snapshot().await
 ```
 
@@ -227,8 +228,9 @@ tested directly from fixture bytes and observations.
 ## 6. Concurrency and cancellation
 
 - Tokio multi-thread runtime. SQLite writes happen synchronously after network work, on
-  the scan task, inside one transaction. The current CLI has no render loop to block; a
-  future TUI will move persistence to a dedicated writer task.
+  the scan task, inside one transaction. The TUI keeps rendering responsive by running
+  actions and data loading on worker threads (each async action gets its own
+  current-thread runtime) and receiving results over an unbounded event channel.
 - Probes use `futures_util::buffer_unordered` with the configured concurrency (default
   64). There is no unbounded spawning. `max_hosts` bounds the candidate set before any
   probe is sent.
@@ -239,9 +241,10 @@ tested directly from fixture bytes and observations.
   bounds, so a scan's total work remains finite.
 - `Ctrl-C` (CLI) triggers a `CancellationToken`. The session is finalized as
   `cancelled` with whatever observations were already recorded. The CLI exits with code
-  3 because the result is incomplete.
-- Progress is not streamed yet. The CLI prints a final report. Phase 7 will add a
-  bounded event channel for the TUI.
+  3 because the result is incomplete. In the TUI, `x` cancels the running action through
+  the same token.
+- Long-running TUI work reports progress through a bounded status line (spinner +
+  elapsed seconds) and posts results back as events; the UI loop never blocks on it.
 
 ## 7. Error model and exit codes
 
@@ -453,12 +456,23 @@ strong identifier that conflicts with a MAC match wins, and the competing MAC ma
 preserved as an `uncertain` link rather than discarded. A locally administered MAC still
 never merges on its own.
 
-### D19 — Service probes only run against hosts that answered
+### D19 — Service and HTTP/TLS probes only run against hosts that answered
 
 Probing every candidate on the service port list would turn discovery into an
-unrequested port scan. The orchestrator therefore runs service probes only for
-addresses that already produced a positive discovery observation. The port set is
-small, plain-text only, and does not include TLS handshakes or authentication.
+unrequested port scan. The orchestrator therefore runs service and HTTP/TLS probes only
+for addresses that already produced a positive discovery observation. The service port
+set is small; HTTP/TLS probes perform one bounded handshake and at most one `HEAD`
+request per port, accept any certificate as evidence, and never authenticate.
+
+### D20 — `rustls` for bounded TLS evidence
+
+TLS evidence needs a real TLS stack. `tokio-rustls` with the `ring` provider is used
+because `ring` is already in the dependency tree, it is pure Rust on Linux, and it avoids
+a native OpenSSL build dependency. Certificate verification is intentionally replaced by
+an accept-any verifier: NetAtlas records the presented certificate as evidence and never
+treats it as a trusted identity. Only response headers are read, no credentials are sent,
+and redirects are not followed. A certificate fingerprint is not yet an identity
+identifier.
 
 ## 11. Known limitations to design around
 
@@ -489,8 +503,9 @@ small, plain-text only, and does not include TLS handshakes or authentication.
 - mDNS results depend on multicast reachability and the platform daemon; SSDP depends on
   plain HTTP descriptions being reachable; NetBIOS is often disabled or filtered. A
   provider that ran and found nothing is `no_evidence`, not proof of absence.
-- Service probing covers a small plain-text port set. TLS-only services, SSH host keys,
-  and TLS certificate fingerprints are not captured yet.
+- Service probing covers a small plain-text port set; HTTP/TLS probing covers 80, 443,
+  8080, and 8443. SSH host keys are not captured. A TLS certificate fingerprint is
+  recorded but not yet used as an identity identifier.
 - A provider failure makes the session `partial`; it does not imply that the failed
   method found nothing.
 

@@ -12,7 +12,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::application::model::{
-    DeviceHistoryEntry, ExistingDevice, ScanResult, SegmentRecord, SessionRecord, SessionStatus,
+    DeviceHistoryEntry, DiscoveryMethod, ExistingDevice, ScanResult, ScanScope, SegmentRecord,
+    SessionRecord, SessionStatus,
 };
 use crate::domain::{
     Confidence, DEFAULT_STALE_AFTER_MS, DeviceDetail, DeviceSessionSnapshot, DeviceSummary,
@@ -34,6 +35,30 @@ pub enum StorageError {
     Oui(#[from] OuiError),
     #[error("invalid stored value: {0}")]
     InvalidValue(String),
+}
+
+/// Outcome of merging one imported record (a session bundle or a device).
+#[derive(Debug, Clone, Default)]
+pub struct MergeOutcome {
+    /// True when the top-level record did not exist and was inserted.
+    pub inserted: bool,
+    /// Child records (snapshots/identifiers/...) added or merged in.
+    pub merged: usize,
+    /// Records already present with identical content.
+    pub skipped_existing: usize,
+    /// Differences that were reported but never overwritten.
+    pub conflicts: Vec<MergeConflict>,
+}
+
+/// One difference found while merging imported records.
+///
+/// Conflicts are reported, never resolved silently: the stored value wins and
+/// the caller decides what to do.
+#[derive(Debug, Clone)]
+pub struct MergeConflict {
+    pub kind: &'static str,
+    pub id: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1774,6 +1799,363 @@ impl Store {
         }
         Ok(links)
     }
+
+    /// Merge an exported session and its device snapshots into storage.
+    ///
+    /// The session is matched by stable ID. An existing session with the same
+    /// scope and discovery methods has missing snapshots merged in; differing
+    /// content is reported as a conflict and never overwritten. With
+    /// `dry_run`, the transaction is rolled back and nothing is written.
+    pub fn import_session_bundle(
+        &mut self,
+        session: &SessionRecord,
+        snapshots: &[DeviceSessionSnapshot],
+        dry_run: bool,
+    ) -> Result<MergeOutcome, StorageError> {
+        let transaction = self.connection.transaction()?;
+        let mut outcome = MergeOutcome::default();
+        let session_id = session.id.to_string();
+        let mut mergeable = true;
+
+        let existing: Option<(String, String, i64)> = transaction
+            .query_row(
+                "SELECT scope_json, methods_json, started_at_ms
+                 FROM scan_sessions WHERE id = ?1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        match existing {
+            None => {
+                transaction.execute(
+                    "INSERT INTO scan_sessions
+                     (id, scope_json, methods_json, config_json, started_at_ms,
+                      finished_at_ms, status, errors_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        session_id,
+                        json_string(&session.scope),
+                        json_string(&session.methods),
+                        "{}",
+                        session.started_at_ms,
+                        session.finished_at_ms,
+                        session.status.as_str(),
+                        json_string(&session.errors)
+                    ],
+                )?;
+                outcome.inserted = true;
+            }
+            Some((scope_json, methods_json, started_at_ms)) => {
+                let existing_scope: Option<ScanScope> = serde_json::from_str(&scope_json).ok();
+                let existing_methods: Vec<DiscoveryMethod> =
+                    serde_json::from_str(&methods_json).unwrap_or_default();
+                let same_scope = existing_scope.is_some_and(|scope| {
+                    scope.interface == session.scope.interface
+                        && scope.target == session.scope.target
+                });
+                if same_scope
+                    && existing_methods == session.methods
+                    && started_at_ms == session.started_at_ms
+                {
+                    outcome.skipped_existing += 1;
+                } else {
+                    mergeable = false;
+                    outcome.conflicts.push(MergeConflict {
+                        kind: "session",
+                        id: session_id.clone(),
+                        message: "session ID exists with different scope, methods, or start time"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
+        if mergeable {
+            for snapshot in snapshots {
+                let device_id = snapshot.device_id.to_string();
+                transaction.execute(
+                    "INSERT INTO devices (id, label, first_seen_ms, last_seen_ms, merged_into)
+                     VALUES (?1, NULL, ?2, ?3, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                        first_seen_ms = MIN(devices.first_seen_ms, excluded.first_seen_ms),
+                        last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms)",
+                    params![device_id, snapshot.first_seen_ms, snapshot.last_seen_ms],
+                )?;
+
+                let ips_json = json_string(&snapshot.ips);
+                let macs_json = json_string(&snapshot.macs);
+                let hostnames_json = json_string(&snapshot.hostnames);
+                let inferences_json = json_string(&snapshot.inferences);
+
+                let existing_snapshot: Option<(i64, i64, String, String, String, String)> =
+                    transaction
+                        .query_row(
+                            "SELECT first_seen_ms, last_seen_ms, ips_json, macs_json,
+                                    hostnames_json, inferences_json
+                             FROM device_sessions WHERE session_id = ?1 AND device_id = ?2",
+                            params![session_id, device_id],
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                    row.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+
+                match existing_snapshot {
+                    None => {
+                        transaction.execute(
+                            "INSERT INTO device_sessions
+                             (session_id, device_id, first_seen_ms, last_seen_ms,
+                              ips_json, macs_json, hostnames_json, inferences_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![
+                                session_id,
+                                device_id,
+                                snapshot.first_seen_ms,
+                                snapshot.last_seen_ms,
+                                ips_json,
+                                macs_json,
+                                hostnames_json,
+                                inferences_json
+                            ],
+                        )?;
+                        outcome.merged += 1;
+                    }
+                    Some((first, last, ips, macs, hostnames, inferences)) => {
+                        let equivalent = first == snapshot.first_seen_ms
+                            && last == snapshot.last_seen_ms
+                            && ips == ips_json
+                            && macs == macs_json
+                            && hostnames == hostnames_json
+                            && inferences == inferences_json;
+                        if equivalent {
+                            outcome.skipped_existing += 1;
+                        } else {
+                            outcome.conflicts.push(MergeConflict {
+                                kind: "device_snapshot",
+                                id: format!("{session_id}/{device_id}"),
+                                message: "snapshot exists with different content".to_string(),
+                            });
+                        }
+                    }
+                }
+
+                transaction.execute(
+                    "INSERT OR IGNORE INTO device_provenance (device_id, source, recorded_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![device_id, "import", now_ms()],
+                )?;
+            }
+
+            transaction.execute(
+                "INSERT OR IGNORE INTO session_provenance (session_id, source, recorded_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id, "import", now_ms()],
+            )?;
+        }
+
+        if dry_run {
+            transaction.rollback()?;
+        } else {
+            transaction.commit()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Merge an exported device (summary + identity graph) into storage.
+    ///
+    /// Records keep their stable IDs. Identifiers are matched by
+    /// `(device_id, kind, normalized)`; a differing value is reported as a
+    /// conflict instead of being overwritten. With `dry_run`, the transaction
+    /// is rolled back and nothing is written.
+    pub fn import_device_bundle(
+        &mut self,
+        detail: &DeviceDetail,
+        dry_run: bool,
+    ) -> Result<MergeOutcome, StorageError> {
+        let transaction = self.connection.transaction()?;
+        let mut outcome = MergeOutcome::default();
+        let summary = &detail.summary;
+        let device_id = summary.id.to_string();
+
+        let existing: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT label FROM devices WHERE id = ?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match existing {
+            None => {
+                transaction.execute(
+                    "INSERT INTO devices (id, label, first_seen_ms, last_seen_ms, merged_into)
+                     VALUES (?1, ?2, ?3, ?4, NULL)",
+                    params![
+                        device_id,
+                        summary.label,
+                        summary.first_seen_ms,
+                        summary.last_seen_ms
+                    ],
+                )?;
+                outcome.inserted = true;
+            }
+            Some(label) => {
+                if label.is_some() && summary.label.is_some() && label != summary.label {
+                    outcome.conflicts.push(MergeConflict {
+                        kind: "device",
+                        id: device_id.clone(),
+                        message: format!(
+                            "device label differs: stored {label:?}, imported {:?}",
+                            summary.label
+                        ),
+                    });
+                }
+                transaction.execute(
+                    "UPDATE devices SET
+                        label = COALESCE(label, ?1),
+                        first_seen_ms = MIN(first_seen_ms, ?2),
+                        last_seen_ms = MAX(last_seen_ms, ?3)
+                     WHERE id = ?4",
+                    params![
+                        summary.label,
+                        summary.first_seen_ms,
+                        summary.last_seen_ms,
+                        device_id
+                    ],
+                )?;
+            }
+        }
+
+        for identifier in &detail.identifiers {
+            let existing_value: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM device_identifiers
+                     WHERE device_id = ?1 AND kind = ?2 AND normalized = ?3
+                     ORDER BY last_seen_ms DESC LIMIT 1",
+                    params![device_id, identifier.kind.as_str(), identifier.normalized],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match existing_value {
+                None => {
+                    Self::upsert_identifier(&transaction, identifier)?;
+                    outcome.merged += 1;
+                }
+                Some(value) if value == identifier.value => outcome.skipped_existing += 1,
+                Some(value) => outcome.conflicts.push(MergeConflict {
+                    kind: "identifier",
+                    id: format!("{}:{}", identifier.kind.as_str(), identifier.normalized),
+                    message: format!(
+                        "identifier differs: stored {value:?}, imported {:?}",
+                        identifier.value
+                    ),
+                }),
+            }
+        }
+
+        // Order matters: evidence references observations.
+        for observation in &detail.observations {
+            let mut observation = observation.clone();
+            if let Some(session_id) = observation.session_id {
+                let session_exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scan_sessions WHERE id = ?1)",
+                    params![session_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if !session_exists {
+                    // Never fabricate a session row: keep the observation but drop
+                    // the dangling link, and report it.
+                    observation.session_id = None;
+                    outcome.conflicts.push(MergeConflict {
+                        kind: "observation",
+                        id: observation.id.to_string(),
+                        message: format!(
+                            "referenced session {session_id} is not present; imported without session link"
+                        ),
+                    });
+                }
+            }
+            Self::insert_observation(&transaction, &observation)?;
+        }
+        for service in &detail.services {
+            Self::insert_service(&transaction, service)?;
+        }
+        for evidence in &detail.evidence {
+            Self::insert_evidence(&transaction, evidence)?;
+        }
+        for inference in &detail.inferences {
+            Self::insert_inference(&transaction, inference)?;
+        }
+        for link in &detail.links {
+            transaction.execute(
+                "INSERT OR IGNORE INTO identity_links
+                 (id, from_device_id, to_device_id, basis, confidence, status, rationale, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    link.id.to_string(),
+                    link.from_device_id.to_string(),
+                    link.to_device_id.to_string(),
+                    link.basis,
+                    link.confidence.as_str(),
+                    link.status.as_str(),
+                    link.rationale,
+                    link.created_at_ms
+                ],
+            )?;
+        }
+
+        transaction.execute(
+            "INSERT OR IGNORE INTO device_provenance (device_id, source, recorded_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![device_id, "import", now_ms()],
+        )?;
+
+        if dry_run {
+            transaction.rollback()?;
+        } else {
+            transaction.commit()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Persist the outcome of an import run for later inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_import_report(
+        &mut self,
+        id: Uuid,
+        dry_run: bool,
+        schema_version: u32,
+        total_records: usize,
+        imported_count: usize,
+        conflict_count: usize,
+        notes: &[String],
+    ) -> Result<(), StorageError> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO import_reports
+             (id, ran_at_ms, dry_run, schema_version, total_records,
+              imported_count, conflict_count, notes_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id.to_string(),
+                now_ms(),
+                i64::from(dry_run),
+                schema_version,
+                total_records as i64,
+                imported_count as i64,
+                conflict_count as i64,
+                json_string(&notes)
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn route_run_from_row(row: &rusqlite::Row<'_>) -> Result<RouteRun, rusqlite::Error> {
@@ -2035,6 +2417,7 @@ mod tests {
                 concurrency: 4,
                 max_hosts: 1_024,
                 service_ports: vec![22, 80],
+                http_tls_ports: vec![80, 443],
                 methods: vec![DiscoveryMethod::Neighbor],
             },
             context: NetworkContext {
@@ -2064,7 +2447,7 @@ mod tests {
         let device_id = scan.devices[0].id;
         store.save_scan(&scan).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
 
         let devices = store.list_devices(None).unwrap();
         assert_eq!(devices.len(), 1);
@@ -2357,7 +2740,7 @@ mod tests {
         run.hops[0].hostname = Some("gateway.local".to_string());
 
         store.save_route_run(&run).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
 
         let listed = store.list_route_runs(None, None, 10).unwrap();
         assert_eq!(listed.len(), 1);
@@ -2392,5 +2775,121 @@ mod tests {
             Some("192.0.2.254".parse().unwrap())
         );
         assert!(store.get_route_run(new_id()).unwrap().is_none());
+    }
+
+    #[test]
+    fn imports_session_bundle_and_reports_conflicts() {
+        let mut source = Store::open_in_memory().unwrap();
+        let scan = sample_scan();
+        source.save_scan(&scan).unwrap();
+        let session = source.get_session(scan.session_id).unwrap().unwrap();
+        let snapshots = source.load_session_snapshots(scan.session_id).unwrap();
+        assert!(!snapshots.is_empty());
+
+        let mut target = Store::open_in_memory().unwrap();
+        let outcome = target
+            .import_session_bundle(&session, &snapshots, false)
+            .unwrap();
+        assert!(outcome.inserted);
+        assert!(outcome.conflicts.is_empty());
+        assert_eq!(target.list_sessions().unwrap().len(), 1);
+        assert_eq!(
+            target
+                .load_session_snapshots(scan.session_id)
+                .unwrap()
+                .len(),
+            snapshots.len()
+        );
+
+        // Re-importing the identical bundle adds nothing.
+        let outcome = target
+            .import_session_bundle(&session, &snapshots, false)
+            .unwrap();
+        assert!(!outcome.inserted);
+        assert!(outcome.conflicts.is_empty());
+        assert_eq!(
+            target
+                .load_session_snapshots(scan.session_id)
+                .unwrap()
+                .len(),
+            snapshots.len()
+        );
+
+        // Same ID with different content is a conflict, never an overwrite.
+        let mut conflicting = session.clone();
+        conflicting.started_at_ms += 1;
+        let outcome = target
+            .import_session_bundle(&conflicting, &[], false)
+            .unwrap();
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(
+            target
+                .get_session(scan.session_id)
+                .unwrap()
+                .unwrap()
+                .started_at_ms,
+            session.started_at_ms
+        );
+
+        // Dry run reports but writes nothing.
+        let mut other = Store::open_in_memory().unwrap();
+        let outcome = other
+            .import_session_bundle(&session, &snapshots, true)
+            .unwrap();
+        assert!(outcome.inserted);
+        assert!(other.list_sessions().unwrap().is_empty());
+        assert!(other.list_devices(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn imports_device_bundle_and_reports_identifier_conflicts() {
+        let mut source = Store::open_in_memory().unwrap();
+        let scan = sample_scan();
+        source.save_scan(&scan).unwrap();
+        let detail = source.get_device(scan.devices[0].id).unwrap().unwrap();
+        assert!(!detail.identifiers.is_empty());
+        let session = source.get_session(scan.session_id).unwrap().unwrap();
+        let snapshots = source.load_session_snapshots(scan.session_id).unwrap();
+
+        let mut target = Store::open_in_memory().unwrap();
+        // Full imports merge sessions before devices, so references resolve.
+        target
+            .import_session_bundle(&session, &snapshots, false)
+            .unwrap();
+        let outcome = target.import_device_bundle(&detail, false).unwrap();
+        assert!(!outcome.inserted); // device row already came from the session bundle
+        assert_eq!(outcome.merged, detail.identifiers.len());
+        assert!(outcome.conflicts.is_empty());
+        let loaded = target.get_device(detail.summary.id).unwrap().unwrap();
+        assert_eq!(loaded.identifiers.len(), detail.identifiers.len());
+
+        // Identical re-import is skipped, not duplicated.
+        let outcome = target.import_device_bundle(&detail, false).unwrap();
+        assert!(!outcome.inserted);
+        assert!(outcome.conflicts.is_empty());
+        let loaded = target.get_device(detail.summary.id).unwrap().unwrap();
+        assert_eq!(loaded.identifiers.len(), detail.identifiers.len());
+
+        // A differing identifier value is reported, not overwritten.
+        let original = detail.identifiers[0].clone();
+        let mut altered = detail.clone();
+        altered.identifiers[0].value.push_str("-different");
+        let outcome = target.import_device_bundle(&altered, false).unwrap();
+        assert_eq!(outcome.conflicts.len(), 1);
+        let still = target.get_device(detail.summary.id).unwrap().unwrap();
+        let stored = still
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.kind == original.kind && identifier.normalized == original.normalized
+            })
+            .expect("original identifier still stored");
+        assert_eq!(stored.value, original.value);
+
+        // Dry run writes nothing for an unknown device.
+        let mut other = Store::open_in_memory().unwrap();
+        let outcome = other.import_device_bundle(&detail, true).unwrap();
+        assert!(outcome.inserted);
+        assert!(other.get_device(detail.summary.id).unwrap().is_none());
     }
 }

@@ -90,10 +90,14 @@ impl Config {
             ConfigFile::default()
         };
 
-        let db_path = match db_override.or(file.db_path.clone()) {
-            Some(path) if path.is_absolute() => path,
-            Some(path) => paths.config_dir.join(path),
-            None => paths.data_dir.join("netatlas.db"),
+        // A --db override from the command line is resolved like any other CLI
+        // path (relative to the working directory); only a db_path from the
+        // config file is resolved against the config directory.
+        let db_path = match (db_override, file.db_path.clone()) {
+            (Some(path), _) => path,
+            (None, Some(path)) if path.is_absolute() => path,
+            (None, Some(path)) => paths.config_dir.join(path),
+            (None, None) => paths.data_dir.join("netatlas.db"),
         };
 
         let config = Self {

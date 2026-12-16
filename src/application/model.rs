@@ -22,6 +22,7 @@ pub enum DiscoveryMethod {
     Ssdp,
     Netbios,
     ServiceProbe,
+    HttpTls,
 }
 
 impl DiscoveryMethod {
@@ -35,6 +36,7 @@ impl DiscoveryMethod {
             Self::Ssdp => "ssdp",
             Self::Netbios => "netbios",
             Self::ServiceProbe => "service_probe",
+            Self::HttpTls => "http_tls",
         }
     }
 }
@@ -127,6 +129,7 @@ pub struct ScanConfig {
     pub concurrency: usize,
     pub max_hosts: usize,
     pub service_ports: Vec<u16>,
+    pub http_tls_ports: Vec<u16>,
     pub methods: Vec<DiscoveryMethod>,
 }
 

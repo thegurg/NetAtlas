@@ -31,6 +31,7 @@ pub struct ProviderAvailability {
     pub ssdp: bool,
     pub netbios: bool,
     pub service_banner: bool,
+    pub http_tls: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,11 +53,20 @@ pub fn identify(
     let mut result = Identification::default();
 
     for device in devices {
+        // Keep each probe paired with the observation ID that represents it, so
+        // evidence rows can reference a persisted observation instead of a
+        // freshly generated ID that violates the evidence foreign key.
+        let mut probe_observations: Vec<(Uuid, &HostProbe)> = Vec::new();
         for host in &device.hosts {
             for probe in &host.probes {
-                result
-                    .observations
-                    .push(observation_from_probe(session_id, device.id, probe));
+                let observation_id = new_id();
+                result.observations.push(observation_from_probe(
+                    observation_id,
+                    session_id,
+                    device.id,
+                    probe,
+                ));
+                probe_observations.push((observation_id, probe));
             }
         }
 
@@ -142,10 +152,8 @@ pub fn identify(
             });
         }
 
-        for host in &device.hosts {
-            for probe in &host.probes {
-                all_evidence.extend(protocol_evidence(device.id, probe));
-            }
+        for (observation_id, probe) in probe_observations {
+            all_evidence.extend(protocol_evidence(device.id, observation_id, probe));
         }
 
         let manufacturer_evidence: Vec<EvidenceRecord> = all_evidence
@@ -210,14 +218,30 @@ pub fn identify(
     result
 }
 
-fn protocol_evidence(device_id: Uuid, probe: &HostProbe) -> Vec<EvidenceRecord> {
+fn protocol_evidence(
+    device_id: Uuid,
+    observation_id: Uuid,
+    probe: &HostProbe,
+) -> Vec<EvidenceRecord> {
     let mut evidence = Vec::new();
     match &probe.protocol {
         Some(ProtocolObservation::Upnp(device)) => {
-            upnp_evidence(device_id, device, probe.observed_at_ms, &mut evidence);
+            upnp_evidence(
+                device_id,
+                observation_id,
+                device,
+                probe.observed_at_ms,
+                &mut evidence,
+            );
         }
         Some(ProtocolObservation::Mdns(service)) => {
-            mdns_evidence(device_id, service, probe.observed_at_ms, &mut evidence);
+            mdns_evidence(
+                device_id,
+                observation_id,
+                service,
+                probe.observed_at_ms,
+                &mut evidence,
+            );
         }
         Some(ProtocolObservation::Service(service)) => {
             if let Some(os_hint) = &service.os_hint
@@ -225,7 +249,7 @@ fn protocol_evidence(device_id: Uuid, probe: &HostProbe) -> Vec<EvidenceRecord> 
             {
                 evidence.push(EvidenceRecord {
                     id: new_id(),
-                    observation_id: new_id(),
+                    observation_id,
                     device_id,
                     property: Property::Os,
                     candidate: json!(os),
@@ -241,13 +265,91 @@ fn protocol_evidence(device_id: Uuid, probe: &HostProbe) -> Vec<EvidenceRecord> 
                 });
             }
         }
+        Some(ProtocolObservation::Http(http)) => {
+            http_evidence(
+                device_id,
+                observation_id,
+                http,
+                probe.observed_at_ms,
+                &mut evidence,
+            );
+        }
+        Some(ProtocolObservation::Tls(tls)) => {
+            tls_evidence(
+                device_id,
+                observation_id,
+                tls,
+                probe.observed_at_ms,
+                &mut evidence,
+            );
+        }
         Some(ProtocolObservation::Netbios(_)) | None => {}
     }
     evidence
 }
 
+fn http_evidence(
+    device_id: Uuid,
+    observation_id: Uuid,
+    http: &crate::domain::HttpObservation,
+    observed_at_ms: i64,
+    evidence: &mut Vec<EvidenceRecord>,
+) {
+    let Some(server) = clean_text(http.server.as_deref()) else {
+        return;
+    };
+    let Some(os) = os_family(&server) else {
+        return;
+    };
+    evidence.push(EvidenceRecord {
+        id: new_id(),
+        observation_id,
+        device_id,
+        property: Property::Os,
+        candidate: json!(os),
+        source: Source::Http,
+        source_unit: http.source_unit.clone(),
+        confidence: Confidence::Low,
+        rationale: format!(
+            "The HTTP Server header on port {} self-reports an operating-system hint ({server}). A header can be stripped, proxied, or misleading.",
+            http.port
+        ),
+        observed_at_ms,
+        expires_at_ms: Some(observed_at_ms + 24 * 60 * 60 * 1000),
+    });
+}
+
+fn tls_evidence(
+    device_id: Uuid,
+    observation_id: Uuid,
+    tls: &crate::domain::TlsObservation,
+    observed_at_ms: i64,
+    evidence: &mut Vec<EvidenceRecord>,
+) {
+    let Some(organization) = clean_text(tls.subject_organization.as_deref()) else {
+        return;
+    };
+    evidence.push(EvidenceRecord {
+        id: new_id(),
+        observation_id,
+        device_id,
+        property: Property::Manufacturer,
+        candidate: json!(organization),
+        source: Source::Tls,
+        source_unit: tls.source_unit.clone(),
+        confidence: Confidence::Low,
+        rationale: format!(
+            "The TLS certificate presented on port {} names {organization} as its subject organization. Certificate fields are self-asserted and may be default, shared, self-signed, or spoofed.",
+            tls.port
+        ),
+        observed_at_ms,
+        expires_at_ms: Some(observed_at_ms + 24 * 60 * 60 * 1000),
+    });
+}
+
 fn upnp_evidence(
     device_id: Uuid,
+    observation_id: Uuid,
     device: &UpnpObservation,
     observed_at_ms: i64,
     evidence: &mut Vec<EvidenceRecord>,
@@ -255,7 +357,7 @@ fn upnp_evidence(
     if let Some(manufacturer) = clean_text(device.manufacturer.as_deref()) {
         evidence.push(EvidenceRecord {
             id: new_id(),
-            observation_id: new_id(),
+            observation_id,
             device_id,
             property: Property::Manufacturer,
             candidate: json!(manufacturer),
@@ -271,7 +373,7 @@ fn upnp_evidence(
     if let Some(model) = upnp_model(device) {
         evidence.push(EvidenceRecord {
             id: new_id(),
-            observation_id: new_id(),
+            observation_id,
             device_id,
             property: Property::Model,
             candidate: json!(model),
@@ -287,7 +389,7 @@ fn upnp_evidence(
     if let Some(category) = upnp_category(device.device_type.as_deref()) {
         evidence.push(EvidenceRecord {
             id: new_id(),
-            observation_id: new_id(),
+            observation_id,
             device_id,
             property: Property::Category,
             candidate: json!(category),
@@ -306,6 +408,7 @@ fn upnp_evidence(
 
 fn mdns_evidence(
     device_id: Uuid,
+    observation_id: Uuid,
     service: &MdnsServiceObservation,
     observed_at_ms: i64,
     evidence: &mut Vec<EvidenceRecord>,
@@ -316,7 +419,7 @@ fn mdns_evidence(
     ) {
         evidence.push(EvidenceRecord {
             id: new_id(),
-            observation_id: new_id(),
+            observation_id,
             device_id,
             property: Property::Manufacturer,
             candidate: json!(manufacturer),
@@ -335,7 +438,7 @@ fn mdns_evidence(
     ) {
         evidence.push(EvidenceRecord {
             id: new_id(),
-            observation_id: new_id(),
+            observation_id,
             device_id,
             property: Property::Model,
             candidate: json!(model),
@@ -351,7 +454,7 @@ fn mdns_evidence(
     if let Some(category) = mdns::category_for_service_type(&service.service_type) {
         evidence.push(EvidenceRecord {
             id: new_id(),
-            observation_id: new_id(),
+            observation_id,
             device_id,
             property: Property::Category,
             candidate: json!(category),
@@ -378,7 +481,7 @@ fn mdns_evidence(
         if let Some(os) = os {
             evidence.push(EvidenceRecord {
                 id: new_id(),
-                observation_id: new_id(),
+                observation_id,
                 device_id,
                 property: Property::Os,
                 candidate: json!(os),
@@ -474,7 +577,7 @@ fn os_family(value: &str) -> Option<&'static str> {
 }
 
 fn manufacturer_unknown_reason(providers: &ProviderAvailability) -> UnknownReason {
-    if !providers.oui && !providers.ssdp && !providers.mdns {
+    if !providers.oui && !providers.ssdp && !providers.mdns && !providers.http_tls {
         UnknownReason::ProviderUnavailable
     } else {
         UnknownReason::NoEvidence
@@ -483,9 +586,11 @@ fn manufacturer_unknown_reason(providers: &ProviderAvailability) -> UnknownReaso
 
 fn unknown_reason_for(property: Property, providers: &ProviderAvailability) -> UnknownReason {
     let available = match property {
-        Property::Manufacturer => providers.oui || providers.ssdp || providers.mdns,
+        Property::Manufacturer => {
+            providers.oui || providers.ssdp || providers.mdns || providers.http_tls
+        }
         Property::Category => providers.mdns || providers.ssdp,
-        Property::Os => providers.service_banner || providers.mdns,
+        Property::Os => providers.service_banner || providers.mdns || providers.http_tls,
         Property::Model => providers.mdns || providers.ssdp,
     };
     if available {
@@ -502,9 +607,9 @@ fn unknown_rationale(
 ) -> String {
     if reason == UnknownReason::ProviderUnavailable {
         let relevant = match property {
-            Property::Manufacturer => "OUI, mDNS, and UPnP",
+            Property::Manufacturer => "OUI, mDNS, UPnP, HTTP, or TLS",
             Property::Category => "mDNS and UPnP",
-            Property::Os => "service-banner and mDNS",
+            Property::Os => "service-banner, mDNS, HTTP, or TLS",
             Property::Model => "mDNS and UPnP",
         };
         format!(
@@ -521,12 +626,13 @@ fn unknown_rationale(
 }
 
 fn observation_from_probe(
+    id: Uuid,
     session_id: Uuid,
     device_id: Uuid,
     probe: &HostProbe,
 ) -> ObservationRecord {
     ObservationRecord {
-        id: new_id(),
+        id,
         session_id: Some(session_id),
         subject_type: SubjectType::Device,
         subject_id: device_id.to_string(),
@@ -571,9 +677,9 @@ mod tests {
     use super::{ProviderAvailability, identify};
     use crate::application::model::ResolvedDevice;
     use crate::domain::{
-        Confidence, HostObservation, HostProbe, IdentifierKind, IdentifierRecord, InferenceStatus,
-        MdnsServiceObservation, Property, ServiceObservation, Source, Transport, UnknownReason,
-        UpnpObservation, ids::new_id,
+        Confidence, HostObservation, HostProbe, HttpObservation, IdentifierKind, IdentifierRecord,
+        InferenceStatus, MdnsServiceObservation, Property, ServiceObservation, Source,
+        TlsObservation, Transport, UnknownReason, UpnpObservation, ids::new_id,
     };
     use crate::infrastructure::oui::{OuiEntry, parse_csv};
 
@@ -584,6 +690,7 @@ mod tests {
             ssdp: true,
             netbios: true,
             service_banner: true,
+            http_tls: true,
         }
     }
 
@@ -825,6 +932,46 @@ mod tests {
         )
     }
 
+    fn http_probe(ip: &str, server: &str) -> HostProbe {
+        let ip: IpAddr = ip.parse().unwrap();
+        HostProbe::http(
+            ip,
+            HttpObservation {
+                port: 80,
+                secure: false,
+                status: Some(200),
+                server: Some(server.to_string()),
+                powered_by: None,
+                location: None,
+                auth_scheme: None,
+                source_unit: format!("http:{ip}:80"),
+            },
+            1_000,
+        )
+    }
+
+    fn tls_probe(ip: &str, organization: &str) -> HostProbe {
+        let ip: IpAddr = ip.parse().unwrap();
+        HostProbe::tls(
+            ip,
+            TlsObservation {
+                port: 443,
+                version: Some("TLSv1.3".to_string()),
+                alpn: Some("http/1.1".to_string()),
+                subject: Some(format!("CN=device.local, O={organization}")),
+                issuer: Some("CN=device.local".to_string()),
+                subject_organization: Some(organization.to_string()),
+                dns_names: vec!["device.local".to_string()],
+                not_before_ms: None,
+                not_after_ms: None,
+                sha256_fingerprint: Some("00".repeat(32)),
+                self_signed: Some(true),
+                source_unit: format!("tls:{ip}:443"),
+            },
+            1_000,
+        )
+    }
+
     #[test]
     fn upnp_supplies_manufacturer_model_and_category() {
         let devices = vec![device_with_probes(vec![upnp_probe(
@@ -954,6 +1101,139 @@ mod tests {
             .unwrap();
         assert_eq!(os.value, Some(json!("Linux")));
         assert_eq!(os.confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn http_server_header_supplies_os_family() {
+        let devices = vec![device_with_probes(vec![http_probe(
+            "192.168.1.10",
+            "Apache/2.4.58 (Ubuntu)",
+        )])];
+        let result = identify(new_id(), &devices, &[], "test", &all_providers(), 2_000);
+        let os = result
+            .inferences
+            .iter()
+            .find(|inference| inference.property == Property::Os)
+            .unwrap();
+        assert_eq!(os.value, Some(json!("Linux")));
+        assert_eq!(os.confidence, Confidence::Low);
+        let evidence = result
+            .evidence
+            .iter()
+            .find(|evidence| evidence.source == Source::Http)
+            .unwrap();
+        assert_eq!(evidence.source_unit, "http:192.168.1.10:80");
+    }
+
+    #[test]
+    fn generic_http_server_does_not_claim_an_os() {
+        let devices = vec![device_with_probes(vec![http_probe(
+            "192.168.1.10",
+            "nginx/1.24.0",
+        )])];
+        let result = identify(new_id(), &devices, &[], "test", &all_providers(), 2_000);
+        let os = result
+            .inferences
+            .iter()
+            .find(|inference| inference.property == Property::Os)
+            .unwrap();
+        assert_eq!(os.status, InferenceStatus::Unknown);
+        assert_eq!(os.unknown_reason, Some(UnknownReason::NoEvidence));
+    }
+
+    #[test]
+    fn tls_subject_organization_supplies_manufacturer_at_low() {
+        let devices = vec![device_with_probes(vec![tls_probe(
+            "192.168.1.10",
+            "Example Devices",
+        )])];
+        let result = identify(new_id(), &devices, &[], "test", &all_providers(), 2_000);
+        let manufacturer = result
+            .inferences
+            .iter()
+            .find(|inference| inference.property == Property::Manufacturer)
+            .unwrap();
+        assert_eq!(manufacturer.value, Some(json!("Example Devices")));
+        assert_eq!(manufacturer.confidence, Confidence::Low);
+        assert_eq!(manufacturer.status, InferenceStatus::Supported);
+        let evidence = result
+            .evidence
+            .iter()
+            .find(|evidence| evidence.source == Source::Tls)
+            .unwrap();
+        assert_eq!(evidence.source_unit, "tls:192.168.1.10:443");
+        assert!(evidence.rationale.contains("self-asserted"));
+    }
+
+    #[test]
+    fn tls_organization_and_oui_disagreement_is_conflicted() {
+        let mut device = device("00:11:22:33:44:55", false);
+        device.hosts[0]
+            .probes
+            .push(tls_probe("192.168.1.10", "Other Vendor"));
+        let result = identify(
+            new_id(),
+            std::slice::from_ref(&device),
+            &entries(),
+            "test",
+            &all_providers(),
+            2_000,
+        );
+        let manufacturer = result
+            .inferences
+            .iter()
+            .find(|inference| inference.property == Property::Manufacturer)
+            .unwrap();
+        assert_eq!(manufacturer.status, InferenceStatus::Conflicted);
+        assert_eq!(manufacturer.value, None);
+        assert!(manufacturer.rationale.contains("Example Networks"));
+        assert!(manufacturer.rationale.contains("Other Vendor"));
+    }
+
+    #[test]
+    fn every_evidence_row_links_to_a_produced_observation() {
+        let mut device = device("00:11:22:33:44:55", false);
+        device.hosts[0].probes.extend([
+            upnp_probe(
+                "192.168.1.10",
+                Some("Example Audio"),
+                Some("SoundOne"),
+                Some("urn:schemas-upnp-org:device:MediaRenderer:1"),
+            ),
+            mdns_probe(
+                "192.168.1.10",
+                "_ipp._tcp.local.",
+                &[
+                    ("manufacturer", "Example Printers"),
+                    ("model", "Laser 9000"),
+                ],
+            ),
+            service_probe("192.168.1.10", "Ubuntu"),
+            http_probe("192.168.1.10", "Apache/2.4.58 (Ubuntu)"),
+            tls_probe("192.168.1.10", "Example Devices"),
+        ]);
+
+        let result = identify(
+            new_id(),
+            std::slice::from_ref(&device),
+            &entries(),
+            "test",
+            &all_providers(),
+            2_000,
+        );
+        assert!(!result.evidence.is_empty());
+        let observation_ids: std::collections::HashSet<_> = result
+            .observations
+            .iter()
+            .map(|observation| observation.id)
+            .collect();
+        for evidence in &result.evidence {
+            assert!(
+                observation_ids.contains(&evidence.observation_id),
+                "evidence for {:?} references an observation that was not produced",
+                evidence.property
+            );
+        }
     }
 
     #[test]

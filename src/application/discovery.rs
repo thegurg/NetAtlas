@@ -27,7 +27,8 @@ use crate::domain::{
     network::enumerate_ipv4_hosts, time::now_ms,
 };
 use crate::infrastructure::{
-    icmp, mdns, netbios, netlink, reverse_dns, service_probe, ssdp, storage::Store, tcp_probe,
+    http_tls_probe, icmp, mdns, netbios, netlink, reverse_dns, service_probe, ssdp, storage::Store,
+    tcp_probe,
 };
 
 /// Per-scan options, normally filled from the CLI with configuration defaults.
@@ -42,6 +43,7 @@ pub struct ScanOptions {
     pub enable_ssdp: bool,
     pub enable_netbios: bool,
     pub enable_services: bool,
+    pub enable_http_tls: bool,
     pub timeout_ms: u64,
     pub dns_timeout_ms: u64,
     pub mdns_window_ms: u64,
@@ -62,6 +64,7 @@ impl ScanOptions {
             enable_ssdp: true,
             enable_netbios: true,
             enable_services: true,
+            enable_http_tls: true,
             timeout_ms: config.timeout_ms,
             dns_timeout_ms: config.dns_timeout_ms,
             mdns_window_ms: 3_000,
@@ -94,6 +97,7 @@ impl ScanOptions {
             && !self.enable_ssdp
             && !self.enable_netbios
             && !self.enable_services
+            && !self.enable_http_tls
         {
             bail!("at least one discovery method must be enabled");
         }
@@ -125,6 +129,9 @@ impl ScanOptions {
         }
         if self.enable_services {
             methods.push(DiscoveryMethod::ServiceProbe);
+        }
+        if self.enable_http_tls {
+            methods.push(DiscoveryMethod::HttpTls);
         }
         methods
     }
@@ -595,6 +602,84 @@ pub async fn run_scan(
         ));
     }
 
+    // HTTP/TLS evidence only for hosts that already answered, for the same
+    // reason as the service probes: discovery must not become a port scan.
+    let http_tls_started = now_ms();
+    if options.enable_http_tls && !cancel.is_cancelled() {
+        let addresses: Vec<IpAddr> = discovered.iter().copied().collect();
+        if addresses.is_empty() {
+            reports.push(provider_report(
+                "http_tls",
+                DiscoveryMethod::HttpTls,
+                ProviderStatus::Ok,
+                http_tls_started,
+                now_ms(),
+                0,
+                None,
+            ));
+        } else {
+            match http_tls_probe::probe_hosts(
+                &addresses,
+                http_tls_probe::DEFAULT_HTTP_TLS_PORTS,
+                Duration::from_millis(options.timeout_ms),
+                options.concurrency,
+                &cancel,
+            )
+            .await
+            {
+                Ok(discovery) => {
+                    let mut observed = 0_usize;
+                    for host in &discovery.hosts {
+                        for http in &host.http {
+                            probes.push(HostProbe::http(host.ip, http.clone(), now_ms()));
+                            observed += 1;
+                        }
+                        for tls in &host.tls {
+                            probes.push(HostProbe::tls(host.ip, tls.clone(), now_ms()));
+                            observed += 1;
+                        }
+                    }
+                    for warning in &discovery.warnings {
+                        context.warnings.push(format!("http/tls probe: {warning}"));
+                    }
+                    reports.push(provider_report(
+                        "http_tls",
+                        DiscoveryMethod::HttpTls,
+                        ProviderStatus::Ok,
+                        http_tls_started,
+                        now_ms(),
+                        observed,
+                        None,
+                    ));
+                }
+                Err(error) => {
+                    reports.push(provider_report(
+                        "http_tls",
+                        DiscoveryMethod::HttpTls,
+                        ProviderStatus::Failed,
+                        http_tls_started,
+                        now_ms(),
+                        0,
+                        Some(ProviderErrorInfo {
+                            kind: ProviderErrorKind::Unavailable,
+                            message: error.to_string(),
+                        }),
+                    ));
+                }
+            }
+        }
+    } else {
+        reports.push(provider_report(
+            "http_tls",
+            DiscoveryMethod::HttpTls,
+            ProviderStatus::Skipped,
+            http_tls_started,
+            now_ms(),
+            0,
+            None,
+        ));
+    }
+
     let hosts = aggregate_probes(&probes, &context);
     let existing = store
         .load_existing_devices(started_at_ms, options.mac_window_ms)
@@ -613,6 +698,7 @@ pub async fn run_scan(
         ssdp: provider_available(&reports, DiscoveryMethod::Ssdp),
         netbios: provider_available(&reports, DiscoveryMethod::Netbios),
         service_banner: provider_available(&reports, DiscoveryMethod::ServiceProbe),
+        http_tls: provider_available(&reports, DiscoveryMethod::HttpTls),
     };
     let mut identification = identify::identify(
         session_id,
@@ -672,6 +758,7 @@ pub async fn run_scan(
             concurrency: options.concurrency,
             max_hosts: options.max_hosts,
             service_ports: service_probe::DEFAULT_SERVICE_PORTS.to_vec(),
+            http_tls_ports: http_tls_probe::DEFAULT_HTTP_TLS_PORTS.to_vec(),
             methods: options.methods(),
         },
         context,
@@ -881,6 +968,8 @@ fn discovered_addresses(probes: &[HostProbe]) -> HashSet<IpAddr> {
                         | crate::domain::ObservationKind::UpnpDescription
                         | crate::domain::ObservationKind::NetbiosName
                         | crate::domain::ObservationKind::ServiceBanner
+                        | crate::domain::ObservationKind::HttpResponse
+                        | crate::domain::ObservationKind::TlsHandshake
                 )
                 || probe
                     .tcp_outcome
@@ -1041,6 +1130,7 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
                 }),
             },
             Some(ProtocolObservation::Netbios(_)) | None => continue,
+            Some(ProtocolObservation::Http(_)) | Some(ProtocolObservation::Tls(_)) => continue,
         };
 
         let key = (

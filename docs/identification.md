@@ -2,9 +2,9 @@
 
 Status: Phase 2 implements identity resolution plus evidence and inference for
 manufacturer, category, OS family, and model from the IEEE OUI registry, mDNS,
-SSDP/UPnP descriptions, NetBIOS names, and bounded TCP service banners. It does not
-implement TLS inspection, SSH host-key capture, TCP/IP stack fingerprinting, or exact OS
-version identification.
+SSDP/UPnP descriptions, NetBIOS names, bounded TCP service banners, and bounded
+HTTP/TLS evidence. It does not implement SSH host-key capture, TCP/IP stack
+fingerprinting, or exact OS version identification.
 
 ## 1. Objective
 
@@ -60,18 +60,19 @@ property.
 | SSDP/UPnP description | medium | medium | — | medium | Self-reported; all fields from one description are one source unit |
 | NetBIOS name/workgroup | — | — | — | — | Naming claim; recorded as an identifier, never property evidence |
 | Open TCP port | — | — | — | — | A port is not proof of a product or category |
-| HTTP `Server` header | — | — | low | — | Product/version stored as service metadata; only explicit OS hints become evidence |
+| HTTP/HTTPS `Server` header | — | — | low | — | Product/version stored as service metadata; only explicit OS hints become evidence |
 | SSH banner | — | — | low | — | OS family only, never exact version |
 | FTP/SMTP banner | — | — | low | — | OS family only; product/version stored as service metadata |
-| TLS certificate subject/SAN | — | — | — | — | Not implemented; reserved as a future identity fingerprint |
+| TLS certificate | low | — | — | — | Subject organization only; the issuer is a CA, never the device manufacturer; SAN/CN are not property evidence; fingerprint recorded but not yet an identifier |
 | OUI registry | medium | — | — | — | Address-block association, not device ownership or model |
 | TCP/IP stack fingerprint | — | — | — | — | Not implemented; never inferred from TTL alone |
 
 `high` is never assigned from a single self-reported field. See the aggregation rubric.
 
-**Phase 2 implementation:** OUI, mDNS, SSDP/UPnP, and service-banner OS hints are active.
-Service product and version strings are persisted as service metadata but are not promoted
-to manufacturer or model evidence. NetBIOS names are identifiers only.
+**Phase 2 implementation:** OUI, mDNS, SSDP/UPnP, service-banner OS hints, HTTP
+`Server` OS hints, and TLS subject organizations are active. Service product and version
+strings are persisted as service metadata but are not promoted to manufacturer or model
+evidence. NetBIOS names are identifiers only.
 
 ## 4. Property rules
 
@@ -85,6 +86,9 @@ to manufacturer or model evidence. NetBIOS names are identifiers only.
   evidence (e.g. an explicit UPnP manufacturer field) exists.
 - An explicit UPnP `manufacturer` field is `medium` evidence. An mDNS TXT
   `manufacturer`/`vendor` field is `low` evidence.
+- A TLS certificate subject organization is `low` evidence. The certificate is
+  self-asserted, may be default or shared, and its issuer names a certificate authority,
+  not the device, so issuer organization is never used as manufacturer evidence.
 - If OUI association and an explicit protocol field agree after normalization,
   confidence becomes `high` and the rationale lists both source units.
 - If they disagree, both values are preserved and the property is `conflicted`.
@@ -121,8 +125,10 @@ Rules:
 ### 4.3 Operating system
 
 - OS is `unknown` by default.
-- SSH, FTP, SMTP, and HTTP banners can support an OS *family* at `low` confidence when
-  the string is explicit (`OpenSSH ... Ubuntu`, `Apache/2.4.58 (Ubuntu)`).
+- SSH, FTP, SMTP, and HTTP(S) banners can support an OS *family* at `low` confidence when
+  the string is explicit (`OpenSSH ... Ubuntu`, `Apache/2.4.58 (Ubuntu)`). A generic
+  `nginx` header is not an OS hint.
+- TLS certificate fields never support an OS claim.
 - mDNS TXT `os`/`osversion` can support a family at `low`; `osxvers` is treated as a
   macOS hint.
 - OS candidates are canonicalized to broad families (`Linux`, `Windows`, `macOS`,
@@ -151,16 +157,19 @@ Service observations are recorded as their own records (port, transport, protoco
 product, version, banner, source, timestamp, details). A service observation can support
 a device property, but service identity and device identity remain separate concepts.
 
-- Probes are bounded and plain-text only: HTTP `HEAD`, and server-first banners for SSH,
-  FTP, and SMTP. Ports: 21, 22, 25, 80, 8080.
-- Service probes run only against hosts that already answered discovery. Discovery does
-  not become an unrequested full port scan.
-- HTTP redirects are not followed, credentials are never sent, and TLS-only services are
-  not probed because a useful banner cannot be obtained without a TLS stack.
+- Probes are bounded: HTTP `HEAD` over plaintext or TLS, and server-first banners for SSH,
+  FTP, and SMTP. Service-banner ports: 21, 22, 25, 80, 8080. HTTP/TLS ports: 80, 443,
+  8080, 8443.
+- Service and HTTP/TLS probes run only against hosts that already answered discovery.
+  Discovery does not become an unrequested full port scan.
+- HTTP redirects are not followed and credentials are never sent. The TLS handshake
+  accepts any certificate because the certificate is evidence to record, not a trust
+  decision; the connection is used only for one `HEAD` request.
 - Product/version strings and raw banners are self-reported service metadata. They are
   not used to assert device manufacturer or model.
 - mDNS resolved services and UPnP descriptions are also persisted as service records so
-  the service inventory and the evidence graph agree.
+  the service inventory and the evidence graph agree. HTTP/TLS observations are persisted
+  as observations; the reserved `services.tls_json` column remains unused.
 
 ## 5. Independence and aggregation
 
@@ -172,6 +181,8 @@ Each evidence row has a `source_unit`. Examples:
   unit, even if they support different properties.
 - One mDNS response: `mdns:<instance-fullname>`.
 - One service exchange: `service:<ip>:<port>`.
+- One TLS handshake: `tls:<ip>:<port>`.
+- One HTTP exchange: `http:<ip>:<port>`.
 - One OUI database version: `oui:<prefix>:<db-version>`.
 - One ICMP exchange: `icmp:<address>:<session>`.
 
@@ -204,8 +215,9 @@ Full rules are in `docs/data-model.md` section 3. Key points:
 - Hostname and NetBIOS name alone never merge.
 - Ambiguous matches create an `uncertain` link, not a merge.
 - Locally administered MACs are weak identity evidence and never OUI evidence.
-- SSH host keys and TLS certificate fingerprints are reserved identifier kinds but are
-  not captured yet.
+- SSH host keys are reserved identifier kinds but are not captured. A TLS certificate
+  SHA-256 fingerprint is recorded as observation metadata, but it is not yet used as an
+  identity identifier.
 
 ## 7. Unknown reasons
 
@@ -226,7 +238,8 @@ Every `unknown` property carries one of:
 
 Phase 2 distinguishes `provider_unavailable` from `no_evidence` using the scan's provider
 reports. A disabled or failed mDNS/SSDP provider produces `provider_unavailable` for
-category and model; a provider that ran and found nothing produces `no_evidence`. The UI
+category and model; a disabled or failed HTTP/TLS provider does the same for manufacturer
+and OS. A provider that ran and found nothing produces `no_evidence`. The UI
 shows the reason and, where useful, what authorized data source could improve
 identification. It does not imply that the source is available or permitted.
 
@@ -276,6 +289,8 @@ working functionality.
 | 13 | TTL value only | OS stays `unknown`; TTL is not used as OS evidence | Implemented by absence: TTL is not collected |
 | 14 | Duplicate hostname on two MACs | No merge; hostname identifier shared with conflict note | No-merge rule implemented; conflict note not yet surfaced |
 | 15 | Malformed SSDP/mDNS fixture | Provider error recorded; no panic; other providers unaffected | Implemented for parsers; provider failures are isolated |
+| 16 | TLS certificate subject organization only | Manufacturer `low`; the CA issuer is never used as manufacturer; model/category stay `unknown` | Implemented and tested |
+| 17 | HTTP `Server: Apache/2.4.58 (Ubuntu)` | OS family `Linux` at `low`; generic `nginx` yields no OS claim | Implemented and tested |
 
 Additional property tests:
 
@@ -298,5 +313,7 @@ Additional property tests:
 - Reporting an OS from TTL alone.
 - Merging devices because they share an IP, a hostname, a NetBIOS name, or a subnet.
 - Presenting UPnP/mDNS self-descriptions as verified facts.
-- Probing TLS-only services without a TLS stack or sending credentials.
+- Treating a TLS certificate as a verified identity, or its issuer as the device
+  manufacturer.
+- Sending credentials during any probe.
 - Hiding a conflict behind one "best" answer.

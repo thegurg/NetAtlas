@@ -26,6 +26,36 @@ fn command() -> (TempDir, Command, PathBuf) {
 }
 
 #[test]
+fn relative_db_override_resolves_from_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::cargo_bin("netatlas").unwrap();
+    command
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .args(["--db", "relative.db", "db", "integrity", "--json"]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        dir.path().join("relative.db").exists(),
+        "relative --db path should be created in the working directory"
+    );
+    assert!(
+        !dir.path()
+            .join("config")
+            .join("netatlas")
+            .join("relative.db")
+            .exists(),
+        "relative --db path must not be resolved against the config directory"
+    );
+}
+
+#[test]
 fn help_lists_available_commands() {
     let (_dir, mut command, _db) = command();
     let output = command.arg("--help").output().unwrap();

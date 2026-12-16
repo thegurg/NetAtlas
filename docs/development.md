@@ -1,10 +1,11 @@
 # NetAtlas development guide
 
-Status: Phase 5 complete, Phase 6 in progress, Phase 7 (TUI) started. Route explorer,
-export/backup/restore/import (measurement slice), scan monitoring, and an initial
-interactive TUI are implemented. Full conflict-aware identity import, richer scheduled/DNS
-monitoring automation, full TUI feature coverage, and cryptographic DNSSEC validation are
-not implemented yet.
+Status: Phases 0-7 implemented on Linux. Discovery/identification, inventory/map,
+DNS diagnostics, route explorer, export/backup/restore, JSON import (measurements by
+default; `--full` merges sessions and devices conflict-aware by stable ID), scan
+monitoring, and an interactive TUI with in-app actions are implemented. Cryptographic
+DNSSEC validation, scheduled DNS monitoring, a TUI settings screen, and IPv6 route
+tracing are not implemented yet.
 
 ## 1. Environment baseline
 
@@ -132,8 +133,9 @@ Dev dependencies: `tempfile` 3.27, `assert_cmd` 2.2, `predicates` 3.1.
 
 `ratatui` 0.30.2 and `crossterm` 0.29.0 are used for the initial TUI slice.
 `hickory-proto` is used through the `hickory_resolver::proto` re-export rather than as a
-direct dependency. TLS inspection would require an explicit TLS dependency and a separate
-design review.
+direct dependency. TLS evidence uses `tokio-rustls` with the `ring` provider, which is
+already in the dependency tree, plus `x509-parser` for certificate fields; see decision
+D20 in `docs/architecture.md`.
 
 ## 4. Code organization and standards
 
@@ -172,6 +174,7 @@ src/
     ssdp.rs               SSDP M-SEARCH and bounded UPnP description fetch
     netbios.rs            wildcard NBSTAT name queries
     service_probe.rs      bounded HTTP/SSH/FTP/SMTP banner probes
+    http_tls_probe.rs     bounded HTTP HEAD and TLS certificate evidence
     oui.rs                IEEE CSV parser, embedded snapshot, lookup
     storage/              SQLite store, migrations, repositories
   cli/                    clap definitions, human/JSON output, exit codes
@@ -204,6 +207,7 @@ Standards:
 | SSDP/UPnP | Header parsing, bounded HTTP body, XML fields, malformed XML rejection | `src/infrastructure/ssdp.rs` |
 | NetBIOS | NBSTAT query layout, name-table parsing, group bit, compressed names | `src/infrastructure/netbios.rs` |
 | Service probes | HTTP/SSH/FTP/SMTP banner parsing, local SSH banner, cancellation | `src/infrastructure/service_probe.rs` |
+| HTTP/TLS probes | HTTP header parsing, certificate subject/SAN parsing, local TLS server, plaintext fallback, cancellation | `src/infrastructure/http_tls_probe.rs` |
 | TCP probe outcomes | Local listener open/refused, cancellation | `src/infrastructure/tcp_probe.rs` |
 | Inventory | Freshness, new/not-observed events, partial caveat, address/MAC/hostname/inference changes, unchanged devices | `src/domain/inventory.rs` |
 | Inventory views | Scope matching, history, search/filter, longest-prefix segment grouping, unassigned devices | `src/application/inventory.rs` |
@@ -284,21 +288,24 @@ Deliverables implemented:
   properties.
 - Safe TCP service probes for HTTP, SSH, FTP, and SMTP with bounded connects, request
   size, response size, and timeouts.
+- Bounded HTTP/TLS evidence: one handshake and one `HEAD` request per port on 80, 443,
+  8080, and 8443; certificate subject organization and explicit HTTP OS hints become
+  low-confidence evidence.
 - Evidence extraction for manufacturer, category, OS family, and model from OUI, UPnP,
-  mDNS, and banner OS hints; correlated fields share one source unit.
+  mDNS, HTTP, TLS, and banner OS hints; correlated fields share one source unit.
 - Strong-identifier linking by UPnP UDN and mDNS instance, including conflict links
   against MAC matches.
 - Provider-aware unknown reasons (`provider_unavailable` vs `no_evidence`).
 - Service observations persisted in the existing `services` table and shown by
   `discover` and `device`.
-- CLI flags `--no-mdns`, `--no-ssdp`, `--no-netbios`, `--no-services`, and
-  `--mdns-window-ms`.
+- CLI flags `--no-mdns`, `--no-ssdp`, `--no-netbios`, `--no-services`, `--no-http-tls`,
+  and `--mdns-window-ms`.
 - Deterministic parser, inference, identity, storage, and aggregation tests.
 
-Phase 2 limitations: no TLS inspection, SSH host keys, or certificate fingerprints;
-service probes cover a small plain-text port set and only hosts that answered discovery;
-mDNS/SSDP/NetBIOS results depend on multicast and firewall conditions; exact OS versions
-and specific device models are not invented.
+Phase 2 limitations: no SSH host keys, and certificate fingerprints are recorded but not
+used as identity identifiers; service and HTTP/TLS probes cover small fixed port sets and
+only hosts that answered discovery; mDNS/SSDP/NetBIOS results depend on multicast and
+firewall conditions; exact OS versions and specific device models are not invented.
 
 ### Phase 3 — LAN inventory and map (done)
 
@@ -366,7 +373,7 @@ discovery, AS/geo enrichment, or continuous route monitoring. Hop discovery depe
 `IP_RECVERR` and environment ICMP permissions. Non-responsive hops and route variability
 are reported as measurements, never as proof of a broken route.
 
-### Phase 6 — monitoring and import/export (in progress)
+### Phase 6 — monitoring and import/export (implemented slice)
 
 Implemented in this slice:
 
@@ -377,10 +384,13 @@ Implemented in this slice:
 - SQLite maintenance commands: `db integrity`, `db backup` (online backup API + integrity
   verification), and `db restore` (validated backup, schema check, destination copy, stale
   WAL/SHM cleanup).
-- JSON import with dry-run (`import json --dry-run`) and transactional apply for
-  non-conflicting DNS measurements and route runs by stable ID, with conflict reporting
-  and no overwrites. Sessions/devices/identity-graph records are reported as unsupported
-  in this slice (no silent merges).
+- JSON import with dry-run and conflict reporting (`import json`, `--dry-run`, `--full`).
+  By default non-conflicting DNS measurements and route runs are imported by stable ID.
+  With `--full`, sessions and device identity graphs are merged transactionally by stable
+  ID (`Store::import_session_bundle` / `Store::import_device_bundle`): existing content is
+  never overwritten, and differences are reported as conflicts. Provenance is recorded in
+  `session_provenance`/`device_provenance`, and each applied import is summarized in
+  `import_reports` (migration `0006_import_provenance`).
 - Migration `0005_monitoring` with `monitor_runs` and `network_events`.
 - `monitor scan` runs an opt-in discovery check (one-shot or `--interval-seconds` loop),
   persists monitor runs, and records derived network events from scan change comparison.
@@ -391,13 +401,10 @@ Implemented in this slice:
 
 Remaining Phase 6 work:
 
-- Full conflict-aware, transactional import with dry-run for sessions, devices, identifiers,
-  evidence, inferences, observations, and services (duplicate detection/conflict reporting,
-  no silent merge).
 - Scheduled DNS monitoring checks, richer event taxonomy/jobs, and additional
   change-detection automation beyond scan-derived events.
 
-### Phase 7 — TUI (in progress)
+### Phase 7 — TUI (implemented slice)
 
 Implemented in current slice:
 
@@ -406,16 +413,19 @@ Implemented in current slice:
   DNS/route history, monitor runs/events, segment map, latest change report) via worker
   threads/channels.
 - Views: dashboard, devices, device detail, map, DNS history, route history, monitoring
-  (runs/events), and history/changes.
-- Device search/filter input, stale-only toggle, keyboard navigation, scrolling, refresh,
-  and explicit stale/unknown/change presentation with evidence-based notes.
+  (runs/events), history/changes, and transfer (import/export with dry-run preview).
+- In-app actions with progress and cancellation: discovery scan (`d`), monitored scan
+  (`m`), DNS query (`n`), route trace (`t`), cancel (`x`), export (`e`), import preview
+  (`i`), full-merge toggle (`f`), apply preview (`a`).
+- Device search/filter input applied across list views, sort-order toggle, stale-only
+  toggle, keyboard navigation, scrolling, refresh, and explicit stale/unknown/change
+  presentation with evidence-based notes.
 
 Remaining Phase 7 work:
 
-- In-TUI actions for discover/DNS/route/monitor operations with progress/cancellation.
-- Import/export and settings views/workflows.
-- Richer sorting/column controls, deeper detail/history drill-down, and improved
-  layout/state handling for large datasets.
+- Settings screen.
+- Richer column controls, deeper detail/history drill-down, and improved layout/state
+  handling for large datasets.
 
 ### Phase 8 — hardening
 

@@ -23,6 +23,8 @@ pub enum Source {
     Netbios,
     TcpProbe,
     ServiceBanner,
+    Http,
+    Tls,
     OuiRegistry,
     UserSupplied,
     Import,
@@ -39,6 +41,8 @@ impl Source {
             Self::Netbios => "netbios",
             Self::TcpProbe => "tcp_probe",
             Self::ServiceBanner => "service_banner",
+            Self::Http => "http",
+            Self::Tls => "tls",
             Self::OuiRegistry => "oui_registry",
             Self::UserSupplied => "user_supplied",
             Self::Import => "import",
@@ -59,6 +63,8 @@ impl std::str::FromStr for Source {
             "netbios" => Ok(Self::Netbios),
             "tcp_probe" => Ok(Self::TcpProbe),
             "service_banner" => Ok(Self::ServiceBanner),
+            "http" => Ok(Self::Http),
+            "tls" => Ok(Self::Tls),
             "oui_registry" => Ok(Self::OuiRegistry),
             "user_supplied" => Ok(Self::UserSupplied),
             "import" => Ok(Self::Import),
@@ -80,6 +86,8 @@ pub enum ObservationKind {
     UpnpDescription,
     NetbiosName,
     ServiceBanner,
+    HttpResponse,
+    TlsHandshake,
 }
 
 impl ObservationKind {
@@ -95,6 +103,8 @@ impl ObservationKind {
             Self::UpnpDescription => "upnp_description",
             Self::NetbiosName => "netbios_name",
             Self::ServiceBanner => "service_banner",
+            Self::HttpResponse => "http_response",
+            Self::TlsHandshake => "tls_handshake",
         }
     }
 }
@@ -114,6 +124,8 @@ impl std::str::FromStr for ObservationKind {
             "upnp_description" => Ok(Self::UpnpDescription),
             "netbios_name" => Ok(Self::NetbiosName),
             "service_banner" => Ok(Self::ServiceBanner),
+            "http_response" => Ok(Self::HttpResponse),
+            "tls_handshake" => Ok(Self::TlsHandshake),
             other => Err(crate::domain::DomainError::InvalidObservationKind(
                 other.to_string(),
             )),
@@ -248,6 +260,42 @@ pub struct ServiceObservation {
     pub source_unit: String,
 }
 
+/// One HTTP response observed over plaintext or TLS.
+///
+/// Header values are self-reported by the peer. Redirects are not followed and
+/// no credentials are sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpObservation {
+    pub port: u16,
+    pub secure: bool,
+    pub status: Option<u16>,
+    pub server: Option<String>,
+    pub powered_by: Option<String>,
+    pub location: Option<String>,
+    pub auth_scheme: Option<String>,
+    pub source_unit: String,
+}
+
+/// One completed TLS handshake and the certificate the peer presented.
+///
+/// Certificate fields are self-asserted by the peer. NetAtlas records them as
+/// evidence; it does not treat them as a verified identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsObservation {
+    pub port: u16,
+    pub version: Option<String>,
+    pub alpn: Option<String>,
+    pub subject: Option<String>,
+    pub issuer: Option<String>,
+    pub subject_organization: Option<String>,
+    pub dns_names: Vec<String>,
+    pub not_before_ms: Option<i64>,
+    pub not_after_ms: Option<i64>,
+    pub sha256_fingerprint: Option<String>,
+    pub self_signed: Option<bool>,
+    pub source_unit: String,
+}
+
 /// Structured protocol data attached to a normalized host probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
@@ -256,6 +304,8 @@ pub enum ProtocolObservation {
     Upnp(UpnpObservation),
     Netbios(NetbiosObservation),
     Service(ServiceObservation),
+    Http(HttpObservation),
+    Tls(TlsObservation),
 }
 
 /// A normalized observation produced by a discovery provider.
@@ -574,6 +624,78 @@ impl HostProbe {
             tcp_port: Some(service.port),
             tcp_outcome: Some(TcpProbeOutcome::Open),
             protocol: Some(ProtocolObservation::Service(service)),
+        }
+    }
+
+    pub fn http(ip: IpAddr, http: HttpObservation, observed_at_ms: i64) -> Self {
+        let value = json!({
+            "ip": ip.to_string(),
+            "port": http.port,
+            "secure": http.secure,
+            "status": http.status,
+            "server": http.server,
+            "powered_by": http.powered_by,
+            "location": http.location,
+            "auth_scheme": http.auth_scheme,
+        });
+        Self {
+            ip,
+            source: Source::Http,
+            method: if http.secure {
+                "https_head".to_string()
+            } else {
+                "http_head".to_string()
+            },
+            kind: ObservationKind::HttpResponse,
+            value,
+            details: json!({
+                "note": "HTTP headers are self-reported; redirects are not followed and no credentials are sent"
+            }),
+            observed_at_ms,
+            expires_at_ms: Some(observed_at_ms + 24 * 60 * 60 * 1000),
+            rtt_ms: None,
+            mac: None,
+            hostname: None,
+            neighbor_state: None,
+            tcp_port: Some(http.port),
+            tcp_outcome: Some(TcpProbeOutcome::Open),
+            protocol: Some(ProtocolObservation::Http(http)),
+        }
+    }
+
+    pub fn tls(ip: IpAddr, tls: TlsObservation, observed_at_ms: i64) -> Self {
+        let value = json!({
+            "ip": ip.to_string(),
+            "port": tls.port,
+            "version": tls.version,
+            "alpn": tls.alpn,
+            "subject": tls.subject,
+            "issuer": tls.issuer,
+            "subject_organization": tls.subject_organization,
+            "dns_names": tls.dns_names,
+            "not_before_ms": tls.not_before_ms,
+            "not_after_ms": tls.not_after_ms,
+            "sha256_fingerprint": tls.sha256_fingerprint,
+            "self_signed": tls.self_signed,
+        });
+        Self {
+            ip,
+            source: Source::Tls,
+            method: "tls_handshake".to_string(),
+            kind: ObservationKind::TlsHandshake,
+            value,
+            details: json!({
+                "note": "the presented certificate is self-asserted and may be self-signed, shared, or spoofed; it is not a verified identity"
+            }),
+            observed_at_ms,
+            expires_at_ms: Some(observed_at_ms + 24 * 60 * 60 * 1000),
+            rtt_ms: None,
+            mac: None,
+            hostname: None,
+            neighbor_state: None,
+            tcp_port: Some(tls.port),
+            tcp_outcome: Some(TcpProbeOutcome::Open),
+            protocol: Some(ProtocolObservation::Tls(tls)),
         }
     }
 }

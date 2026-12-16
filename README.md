@@ -1,24 +1,46 @@
 # NetAtlas
 
-Linux-first network exploration and diagnostics in Rust, with a CLI over a shared engine
-and SQLite history. (TUI planned.)
+Linux-first network exploration and diagnostics in Rust, with a CLI and a TUI over a
+shared engine and SQLite history.
 
-> **Status:** Phase 5 complete; Phase 6 in progress; Phase 7 (TUI) started. Discovery,
-> identification, LAN inventory/map, OUI import/lookup, DNS query/compare/history, route
-> trace/history/compare, JSON/CSV export, SQLite backup/restore/integrity, JSON import with
-> dry-run for non-conflicting DNS/route measurements, opt-in scan monitoring, and an
-> initial interactive TUI are implemented. Full conflict-aware session/device identity
-> import, richer scheduled/DNS monitoring automation, full TUI feature coverage
-> (in-app scans/DNS/route actions, settings, import/export flows), and cryptographic DNSSEC
-> validation are not implemented yet. This README describes what works now and what remains
-> limited.
+> **Status:** Phases 0-7 implemented on Linux: discovery, identification, LAN
+> inventory/map, OUI import/lookup, DNS query/compare/history, route
+> trace/history/compare, JSON/CSV export, SQLite backup/restore/integrity, JSON import
+> (measurement-only by default; `--full` for conflict-aware session/device merging),
+> opt-in scan monitoring, and an interactive TUI with in-app scan/DNS/route/monitor
+> actions, progress/cancellation, filtering/sorting, and import/export workflows.
+> Not implemented yet: cryptographic DNSSEC validation, scheduled DNS monitoring,
+> a TUI settings screen, and IPv6 route tracing. This README describes what works now
+> and what remains limited.
+
+## Install
+
+```bash
+# From source (Rust 1.89+)
+cargo install --path .
+
+# Or build a static release binary
+cargo build --release
+```
+
+Prebuilt static Linux binaries (x86_64 / aarch64) are attached to GitHub releases.
+
+## Quickstart
+
+```bash
+netatlas interfaces          # see interfaces, routes, neighbours
+netatlas discover            # scan the default segment, store results
+netatlas devices             # list what was found
+netatlas tui                 # explore, scan, resolve, trace, import/export
+```
+
 
 ## What works now
 
 ```bash
 netatlas interfaces
 netatlas discover [--interface wlo1] [--target 192.168.1.0/24]
-netatlas discover --target 192.168.1.0/24 --no-mdns --no-ssdp --no-netbios --no-services
+netatlas discover --target 192.168.1.0/24 --no-mdns --no-ssdp --no-netbios --no-services --no-http-tls
 netatlas devices [--search TEXT] [--segment 192.168.1.0/24] [--stale]
 netatlas device <uuid>
 netatlas map [--interface wlo1]
@@ -47,7 +69,8 @@ netatlas db restore --input ./netatlas-backup.db [--to ./netatlas-restored.db]
 ```
 
 Every command supports `--json`, `--help`, and the documented exit codes. A global
-`--db <path>` overrides the SQLite database location.
+`--db <path>` overrides the SQLite database location (relative paths resolve from the
+current directory; a `db_path` in the config file resolves from the config directory).
 
 ### Discovery
 
@@ -64,11 +87,15 @@ The current provider set uses these sources:
 7. NetBIOS wildcard NBSTAT queries; names are claims, not verified identities.
 8. Safe TCP service probes (HTTP `HEAD`, SSH/FTP/SMTP banners) on ports 21, 22, 25, 80,
    and 8080, only for hosts that already answered.
+9. Bounded HTTP/TLS evidence on ports 80, 443, 8080, and 8443: one TLS handshake plus one
+   HTTP `HEAD` per port, only for hosts that already answered. The presented certificate
+   is recorded as self-asserted evidence, never as a trusted identity.
 
 Each provider can be disabled with `--no-icmp`, `--no-tcp`, `--no-dns`, `--no-mdns`,
-`--no-ssdp`, `--no-netbios`, or `--no-services`. Scans are explicit in scope, bounded by
-`--max-hosts` and `--concurrency`, and cancellable with Ctrl-C. A provider failure is
-recorded and does not erase other results; the session becomes `partial`.
+`--no-ssdp`, `--no-netbios`, `--no-services`, or `--no-http-tls`. Scans are explicit in
+scope, bounded by `--max-hosts` and `--concurrency`, and cancellable with Ctrl-C. A
+provider failure is recorded and does not erase other results; the session becomes
+`partial`.
 
 ### Identification
 
@@ -170,9 +197,10 @@ binary and imported on first open.
 - mDNS results depend on multicast reachability and the platform daemon; SSDP depends on
   plain HTTP descriptions being reachable; NetBIOS is often disabled or filtered. A
   provider that ran and found nothing is `no_evidence`, not proof of absence.
-- Service probes cover a small plain-text port set and only hosts that already answered
-  discovery. TLS-only services, SSH host keys, and TLS certificate fingerprints are not
-  captured yet.
+- Service probes cover a small plain-text port set, and HTTP/TLS probes cover ports 80,
+  443, 8080, and 8443; both only run against hosts that already answered discovery. SSH
+  host keys are not captured, and a TLS certificate fingerprint is recorded but not yet
+  used as an identity identifier.
 - Banners and UPnP/mDNS descriptions are self-reported and can be stale or misleading.
   They are evidence, not verified facts.
 - Locally administered MACs without a matching UDN or mDNS instance still produce a new
@@ -206,19 +234,21 @@ binary and imported on first open.
   DNS measurements, and route runs; CSV export is lossy (no evidence graph, observations,
   identifier history, DNS, or route measurements). Exports/imports contain network
   observations and should be treated as sensitive data.
-- JSON import with dry-run is implemented for non-conflicting DNS measurements and route
-  runs by stable ID (conflicts reported, never overwritten). Full conflict-aware import of
-  sessions/devices/identifiers/evidence/inference/observation graphs is not implemented yet;
-  use `db backup/restore` for full-fidelity restoration.
+- JSON import is implemented with dry-run and conflict reporting. By default it imports
+  non-conflicting DNS measurements and route runs by stable ID. With `--full` it also
+  merges sessions and device identity graphs by stable ID: existing content is never
+  overwritten, and differences (scope, snapshot content, labels, identifiers) are reported
+  as conflicts. Use `db backup/restore` for byte-exact restoration.
 - Opt-in scan monitoring is implemented (`monitor scan`/`runs`/`events`) with persisted
   runs and scan-derived change events; scheduled DNS monitoring checks and richer automated
   monitoring jobs are not implemented yet.
-- Initial TUI (`netatlas tui`) provides dashboard, devices (filter/search, stale toggle),
+- The TUI (`netatlas tui`) provides dashboard, devices (filter/search/sort, stale toggle),
   device detail (evidence/inferences/identifiers/services), map (logical segment view),
-  DNS and route history, monitoring runs/events, and history/changes views with background
-  loading, scrolling/navigation, and terminal restore. In-TUI scan/DNS/route/monitor
-  execution with progress/cancellation, settings, and import/export workflows are follow-up work.
-- No TUI or cryptographic DNSSEC validation yet.
+  DNS and route history, monitoring runs/events, history/changes, and an import/export
+  transfer view with dry-run preview. It can run discovery scans, monitored scans, DNS
+  queries, and route traces in the background with progress and cancellation. A settings
+  screen is not implemented yet.
+- Cryptographic DNSSEC validation is not implemented.
 - No live-network tests run during `cargo test`; they are opt-in only.
 
 ## Build and test

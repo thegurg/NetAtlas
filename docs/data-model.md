@@ -229,8 +229,9 @@ resolved, the rules are applied in this order:
 
 UPnP UDNs and mDNS instance names are self-reported, but they are intended to be stable
 and are more specific than a hostname. A UDN is recorded with `high` identifier
-confidence; an mDNS instance with `medium`. SSH host-key and TLS certificate
-fingerprints are part of the design but are not observed yet.
+confidence; an mDNS instance with `medium`. SSH host-key fingerprints are part of the
+design but are not observed yet. A TLS certificate SHA-256 fingerprint is recorded on
+the observation, but it is not yet stored as a `tls_certificate` identifier.
 
 ### 3.3 Locally administered MAC addresses
 
@@ -575,6 +576,9 @@ CREATE TABLE services (
     details_json   TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX idx_services_device ON services(device_id, observed_at_ms);
+
+-- tls_json is reserved. HTTP/TLS evidence is currently persisted as observations
+-- (with the certificate fields in the observation value), not as service records.
 
 CREATE TABLE oui_sources (
     id             TEXT PRIMARY KEY,

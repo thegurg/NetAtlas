@@ -45,6 +45,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0005_monitoring",
         sql: include_str!("migrations/0005_monitoring.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_import_provenance",
+        sql: include_str!("migrations/0006_import_provenance.sql"),
+    },
 ];
 
 pub fn supported_version() -> i64 {

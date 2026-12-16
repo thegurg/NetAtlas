@@ -1,7 +1,7 @@
 //! Command-line interface.
 //!
 //! Presentation only: every command calls the same application services the
-//! future TUI will use. No discovery, inference, or SQL lives here.
+//! TUI uses. No discovery, inference, or SQL lives here.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -162,6 +162,9 @@ struct DiscoverArgs {
     /// Disable safe TCP service banner probes.
     #[arg(long)]
     no_services: bool,
+    /// Disable HTTP and TLS evidence probes.
+    #[arg(long)]
+    no_http_tls: bool,
     /// mDNS browse window in milliseconds.
     #[arg(long, value_name = "MS")]
     mdns_window_ms: Option<u64>,
@@ -419,7 +422,7 @@ struct MonitorEventsArgs {
 enum ImportCommand {
     /// Validate and optionally import a JSON export bundle.
     /// Imports non-conflicting DNS measurements and route runs by stable ID.
-    /// Sessions/devices are reported but not merged automatically in this slice.
+    /// With --full, sessions and devices are merged conflict-aware by stable ID.
     Json {
         /// Input JSON export file.
         #[arg(long, value_name = "PATH")]
@@ -427,6 +430,9 @@ enum ImportCommand {
         /// Validate and report without writing to the database.
         #[arg(long)]
         dry_run: bool,
+        /// Also merge sessions, devices, and identity-graph records.
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -1243,6 +1249,7 @@ fn discover_args_to_options(
     options.enable_ssdp = !args.no_ssdp;
     options.enable_netbios = !args.no_netbios;
     options.enable_services = !args.no_services;
+    options.enable_http_tls = !args.no_http_tls;
     options.validate().map_err(|error| error.to_string())?;
     Ok(options)
 }
@@ -1913,10 +1920,14 @@ fn run_export(command: ExportCommand, config: &Config, json_output: bool) -> Res
 
 fn run_import(command: ImportCommand, config: &Config, json_output: bool) -> Result<i32> {
     match command {
-        ImportCommand::Json { input, dry_run } => {
+        ImportCommand::Json {
+            input,
+            dry_run,
+            full,
+        } => {
             let export = import::load_export(&input)?;
             let mut store = Store::open(&config.db_path)?;
-            let report = import::import_json(&mut store, export, dry_run, false)?;
+            let report = import::import_json(&mut store, export, dry_run, full)?;
             let has_conflicts = !report.conflicts.is_empty();
             if json_output {
                 print_json(&json!({

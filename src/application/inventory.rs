@@ -427,6 +427,7 @@ mod tests {
                 concurrency: 4,
                 max_hosts: 1_024,
                 service_ports: vec![22, 80],
+                http_tls_ports: vec![80, 443],
                 methods: vec![DiscoveryMethod::Neighbor],
             },
             context: NetworkContext {
