@@ -200,7 +200,7 @@ Standards:
 | --- | --- | --- |
 | Subnet/host enumeration | Pure unit tests, including /31, /32, oversized prefixes | `src/domain/network.rs` |
 | MAC/OUI | Parser tests, longest-prefix match, local-admin detection, malformed input | `src/domain/network.rs`, `src/infrastructure/oui.rs` |
-| Identity resolution | Same MAC/new IP, same IP/new MAC, local MAC, IP-only, expiry | `src/application/identity.rs` |
+| Identity resolution | Same MAC/new IP, same IP/new MAC, local MAC, IP-only, expiry, TLS fingerprint linking, shared self-signed certificate, certificate rotation, strong-ID vs MAC conflict | `src/application/identity.rs` |
 | Evidence/inference | Agreement, conflict, correlated units, expiry, OUI, protocol evidence, unknown reasons | `src/domain/inference.rs`, `src/application/identify.rs` |
 | Probe aggregation | ICMP/TCP/neighbour/reverse-DNS facts, protocol responses as presence, timeout is not presence | `src/application/discovery.rs` |
 | mDNS | TXT property parsing, service-type category mapping | `src/infrastructure/mdns.rs` |
@@ -302,8 +302,8 @@ Deliverables implemented:
   and `--mdns-window-ms`.
 - Deterministic parser, inference, identity, storage, and aggregation tests.
 
-Phase 2 limitations: no SSH host keys, and certificate fingerprints are recorded but not
-used as identity identifiers; service and HTTP/TLS probes cover small fixed port sets and
+Phase 2 limitations: no SSH host keys; TLS certificate fingerprints link only
+non-self-signed, specific certificates; service and HTTP/TLS probes cover small fixed port sets and
 only hosts that answered discovery; mDNS/SSDP/NetBIOS results depend on multicast and
 firewall conditions; exact OS versions and specific device models are not invented.
 

@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::application::model::{ExistingDevice, ResolvedDevice};
 use crate::domain::{
     Confidence, HostObservation, HostProbe, IdentifierKind, IdentifierRecord, IdentityLink,
-    LinkStatus, MacAddress, ProtocolObservation, Source, ids::new_id,
+    LinkStatus, MacAddress, ProtocolObservation, Source, TlsObservation, ids::new_id,
 };
 
 /// Default window in which a MAC address is considered the same device.
@@ -35,6 +35,11 @@ pub const DEFAULT_IP_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Default window in which a UPnP UDN or mDNS instance name still links.
 pub const DEFAULT_STRONG_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// Default window in which a TLS certificate fingerprint still links.
+///
+/// Shorter than the UDN/mDNS window because certificates rotate.
+pub const DEFAULT_TLS_CERT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone)]
 pub struct IdentityResolution {
@@ -142,6 +147,14 @@ fn select_device(
                     device.mdns_instances.iter().any(|(candidate, last_seen)| {
                         candidate == value && *last_seen >= now_ms - DEFAULT_STRONG_WINDOW_MS
                     })
+                }
+                IdentifierKind::TlsCertificate => {
+                    device
+                        .tls_certificates
+                        .iter()
+                        .any(|(candidate, last_seen)| {
+                            candidate == value && *last_seen >= now_ms - DEFAULT_TLS_CERT_WINDOW_MS
+                        })
                 }
                 _ => false,
             };
@@ -271,6 +284,11 @@ fn strong_identifiers(host: &HostObservation) -> Vec<(IdentifierKind, String)> {
                     identifiers.push((IdentifierKind::MdnsInstance, normalized));
                 }
             }
+            Some(ProtocolObservation::Tls(tls)) => {
+                if let Some(fingerprint) = strong_tls_certificate(tls) {
+                    identifiers.push((IdentifierKind::TlsCertificate, fingerprint));
+                }
+            }
             _ => {}
         }
     }
@@ -294,6 +312,43 @@ pub(crate) fn normalize_udn(value: &str) -> String {
 
 pub(crate) fn normalize_mdns_instance(value: &str) -> String {
     value.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Normalized certificate fingerprint, if the observation carries a valid one.
+fn tls_fingerprint(tls: &TlsObservation) -> Option<String> {
+    let fingerprint = tls
+        .sha256_fingerprint
+        .as_deref()?
+        .trim()
+        .to_ascii_lowercase();
+    if fingerprint.len() == 64 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(fingerprint)
+    } else {
+        None
+    }
+}
+
+/// A certificate fingerprint may be used for merging only when it is unlikely
+/// to be a shared default.
+///
+/// Self-signed certificates are frequently generated once per product line and
+/// shipped to every unit, so a matching fingerprint does not prove a shared
+/// device. The same applies to a certificate with no subject organization and
+/// no subject alternative names. Such certificates are still recorded as
+/// low-confidence identifiers; they simply never merge devices.
+fn strong_tls_certificate(tls: &TlsObservation) -> Option<String> {
+    if tls.self_signed != Some(false) {
+        return None;
+    }
+    let has_specific_subject = tls
+        .subject_organization
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || !tls.dns_names.is_empty();
+    if !has_specific_subject {
+        return None;
+    }
+    tls_fingerprint(tls)
 }
 
 fn record_address_reuse(
@@ -588,6 +643,43 @@ impl DeviceBuilder {
                         });
                     }
                 }
+                Some(ProtocolObservation::Tls(tls)) => {
+                    let Some(fingerprint) = tls_fingerprint(tls) else {
+                        continue;
+                    };
+                    if !self
+                        .extra_values
+                        .insert((IdentifierKind::TlsCertificate, fingerprint.clone()))
+                    {
+                        continue;
+                    }
+                    let merge_eligible = strong_tls_certificate(tls).is_some();
+                    self.identifiers.push(IdentifierRecord {
+                        id: new_id(),
+                        device_id: self.id,
+                        kind: IdentifierKind::TlsCertificate,
+                        value: fingerprint.clone(),
+                        normalized: fingerprint,
+                        source: Source::Tls,
+                        first_seen_ms: probe.observed_at_ms,
+                        last_seen_ms: probe.observed_at_ms,
+                        confidence: if merge_eligible {
+                            Confidence::Medium
+                        } else {
+                            Confidence::Low
+                        },
+                        details: json!({
+                            "port": tls.port,
+                            "subject": tls.subject,
+                            "issuer": tls.issuer,
+                            "subject_organization": tls.subject_organization,
+                            "dns_names": tls.dns_names,
+                            "self_signed": tls.self_signed,
+                            "merge_eligible": merge_eligible,
+                            "note": "self-signed or generic certificates are often shared defaults and never merge devices",
+                        }),
+                    });
+                }
                 Some(ProtocolObservation::Netbios(name)) => {
                     let normalized = name.name.trim().to_ascii_lowercase();
                     if !normalized.is_empty()
@@ -661,7 +753,7 @@ mod tests {
     use crate::application::model::ExistingDevice;
     use crate::domain::{
         Confidence, HostObservation, HostProbe, IdentifierKind, LinkStatus, MacAddress,
-        MdnsServiceObservation, Source, UpnpObservation,
+        MdnsServiceObservation, Source, TlsObservation, UpnpObservation,
     };
 
     fn mac(value: &str) -> MacAddress {
@@ -699,6 +791,7 @@ mod tests {
             hostnames: Vec::new(),
             upnp_udns: Vec::new(),
             mdns_instances: Vec::new(),
+            tls_certificates: Vec::new(),
         }
     }
 
@@ -975,6 +1068,166 @@ mod tests {
             super::DEFAULT_MAC_WINDOW_MS,
         );
         assert_eq!(resolved.devices[0].id, udn_device.id);
+        assert!(
+            resolved
+                .links
+                .iter()
+                .any(|link| link.basis == "strong_identifier_conflict"
+                    && link.status == LinkStatus::Uncertain)
+        );
+    }
+
+    fn fingerprint(byte: &str) -> String {
+        byte.repeat(32)
+    }
+
+    fn tls_probe(
+        ip: &str,
+        sha256: &str,
+        self_signed: bool,
+        organization: Option<&str>,
+    ) -> HostProbe {
+        let ip: IpAddr = ip.parse().unwrap();
+        HostProbe::tls(
+            ip,
+            TlsObservation {
+                port: 443,
+                version: Some("TLSv1.3".to_string()),
+                alpn: Some("http/1.1".to_string()),
+                subject: organization
+                    .map(|organization| format!("CN=device.example, O={organization}")),
+                issuer: Some(if self_signed {
+                    "CN=device.example".to_string()
+                } else {
+                    "CN=Example CA".to_string()
+                }),
+                subject_organization: organization.map(ToString::to_string),
+                dns_names: vec!["device.example".to_string()],
+                not_before_ms: None,
+                not_after_ms: None,
+                sha256_fingerprint: Some(sha256.to_string()),
+                self_signed: Some(self_signed),
+                source_unit: format!("tls:{ip}:443"),
+            },
+            1_000,
+        )
+    }
+
+    #[test]
+    fn same_tls_fingerprint_on_two_ips_is_one_device() {
+        let sha256 = fingerprint("ab");
+        let first = with_probe(
+            host("192.168.1.10", None),
+            tls_probe("192.168.1.10", &sha256, false, Some("Example Devices")),
+        );
+        let second = with_probe(
+            host("192.168.1.11", None),
+            tls_probe("192.168.1.11", &sha256, false, Some("Example Devices")),
+        );
+        let resolved = resolve(&[first, second], &[], 2_000, super::DEFAULT_MAC_WINDOW_MS);
+        assert_eq!(resolved.devices.len(), 1);
+        assert_eq!(resolved.devices[0].hosts.len(), 2);
+        let certificate = resolved.devices[0]
+            .identifiers
+            .iter()
+            .find(|identifier| identifier.kind == IdentifierKind::TlsCertificate)
+            .unwrap();
+        assert_eq!(certificate.normalized, sha256);
+        assert_eq!(certificate.confidence, Confidence::Medium);
+        assert_eq!(certificate.details["merge_eligible"], json!(true));
+    }
+
+    #[test]
+    fn generic_self_signed_certificate_does_not_merge() {
+        let sha256 = fingerprint("cd");
+        let first = with_probe(
+            host("192.168.1.10", Some(mac("00:11:22:33:44:55"))),
+            tls_probe("192.168.1.10", &sha256, true, None),
+        );
+        let second = with_probe(
+            host("192.168.1.11", Some(mac("aa:bb:cc:dd:ee:ff"))),
+            tls_probe("192.168.1.11", &sha256, true, None),
+        );
+        let resolved = resolve(&[first, second], &[], 2_000, super::DEFAULT_MAC_WINDOW_MS);
+        assert_eq!(resolved.devices.len(), 2);
+        for device in &resolved.devices {
+            let certificate = device
+                .identifiers
+                .iter()
+                .find(|identifier| identifier.kind == IdentifierKind::TlsCertificate)
+                .unwrap();
+            assert_eq!(certificate.confidence, Confidence::Low);
+            assert_eq!(certificate.details["merge_eligible"], json!(false));
+        }
+    }
+
+    #[test]
+    fn rotated_certificate_on_same_mac_keeps_device() {
+        let old = fingerprint("11");
+        let new = fingerprint("22");
+        let mut previous = existing("00:11:22:33:44:55", "192.168.1.10");
+        previous.tls_certificates.push((old, 900));
+        let observation = with_probe(
+            host("192.168.1.11", Some(mac("00:11:22:33:44:55"))),
+            tls_probe("192.168.1.11", &new, false, Some("Example Devices")),
+        );
+        let resolved = resolve(
+            &[observation],
+            std::slice::from_ref(&previous),
+            2_000,
+            super::DEFAULT_MAC_WINDOW_MS,
+        );
+        assert_eq!(resolved.devices.len(), 1);
+        assert_eq!(resolved.devices[0].id, previous.id);
+        assert!(
+            resolved.devices[0]
+                .identifiers
+                .iter()
+                .any(
+                    |identifier| identifier.kind == IdentifierKind::TlsCertificate
+                        && identifier.value == new
+                )
+        );
+    }
+
+    #[test]
+    fn expired_tls_fingerprint_does_not_link() {
+        let sha256 = fingerprint("33");
+        let mut previous = existing("00:11:22:33:44:55", "192.168.1.10");
+        previous.tls_certificates.push((sha256.clone(), 900));
+        let now = 900 + super::DEFAULT_TLS_CERT_WINDOW_MS + 1;
+        let observation = with_probe(
+            host("192.168.1.11", None),
+            tls_probe("192.168.1.11", &sha256, false, Some("Example Devices")),
+        );
+        let resolved = resolve(
+            &[observation],
+            std::slice::from_ref(&previous),
+            now,
+            super::DEFAULT_MAC_WINDOW_MS,
+        );
+        assert_ne!(resolved.devices[0].id, previous.id);
+    }
+
+    #[test]
+    fn tls_certificate_and_mac_conflict_is_preserved() {
+        let sha256 = fingerprint("44");
+        let mut certificate_device = existing("00:11:22:33:44:55", "192.168.1.10");
+        certificate_device
+            .tls_certificates
+            .push((sha256.clone(), 900));
+        let mac_device = existing("aa:bb:cc:dd:ee:ff", "192.168.1.20");
+        let observation = with_probe(
+            host("192.168.1.30", Some(mac("aa:bb:cc:dd:ee:ff"))),
+            tls_probe("192.168.1.30", &sha256, false, Some("Example Devices")),
+        );
+        let resolved = resolve(
+            &[observation],
+            &[certificate_device.clone(), mac_device],
+            2_000,
+            super::DEFAULT_MAC_WINDOW_MS,
+        );
+        assert_eq!(resolved.devices[0].id, certificate_device.id);
         assert!(
             resolved
                 .links

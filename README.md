@@ -199,8 +199,9 @@ binary and imported on first open.
   provider that ran and found nothing is `no_evidence`, not proof of absence.
 - Service probes cover a small plain-text port set, and HTTP/TLS probes cover ports 80,
   443, 8080, and 8443; both only run against hosts that already answered discovery. SSH
-  host keys are not captured, and a TLS certificate fingerprint is recorded but not yet
-  used as an identity identifier.
+  host keys are not captured. A TLS certificate fingerprint links devices only when the
+  certificate is not self-signed and has a specific subject; shared default certificates
+  never merge devices.
 - Banners and UPnP/mDNS descriptions are self-reported and can be stale or misleading.
   They are evidence, not verified facts.
 - Locally administered MACs without a matching UDN or mDNS instance still produce a new

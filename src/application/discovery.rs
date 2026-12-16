@@ -1079,6 +1079,7 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
                 product: service.product.clone(),
                 version: service.version.clone(),
                 banner: service.banner.clone(),
+                tls: None,
                 source: Source::ServiceBanner,
                 observed_at_ms: probe.observed_at_ms,
                 details: json!({
@@ -1100,6 +1101,7 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
                     .cloned(),
                 version: service.properties.get("version").cloned(),
                 banner: None,
+                tls: None,
                 source: Source::Mdns,
                 observed_at_ms: probe.observed_at_ms,
                 details: json!({
@@ -1119,6 +1121,7 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
                 product: device.model_name.clone(),
                 version: None,
                 banner: None,
+                tls: None,
                 source: Source::Ssdp,
                 observed_at_ms: probe.observed_at_ms,
                 details: json!({
@@ -1130,7 +1133,53 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
                 }),
             },
             Some(ProtocolObservation::Netbios(_)) | None => continue,
-            Some(ProtocolObservation::Http(_)) | Some(ProtocolObservation::Tls(_)) => continue,
+            Some(ProtocolObservation::Http(http)) => ServiceRecord {
+                id: new_id(),
+                device_id,
+                ip: probe.ip,
+                port: http.port,
+                transport: Transport::Tcp,
+                protocol: Some(if http.secure {
+                    "https".to_string()
+                } else {
+                    "http".to_string()
+                }),
+                product: None,
+                version: None,
+                banner: http.server.clone(),
+                tls: None,
+                source: Source::Http,
+                observed_at_ms: probe.observed_at_ms,
+                details: json!({
+                    "source_unit": http.source_unit,
+                    "status": http.status,
+                    "powered_by": http.powered_by,
+                    "location": http.location,
+                    "auth_scheme": http.auth_scheme,
+                }),
+            },
+            Some(ProtocolObservation::Tls(tls)) => ServiceRecord {
+                id: new_id(),
+                device_id,
+                ip: probe.ip,
+                port: tls.port,
+                transport: Transport::Tcp,
+                protocol: Some("tls".to_string()),
+                product: tls.subject_organization.clone(),
+                version: None,
+                banner: tls.subject.clone(),
+                tls: Some(tls.clone()),
+                source: Source::Tls,
+                observed_at_ms: probe.observed_at_ms,
+                details: json!({
+                    "source_unit": tls.source_unit,
+                    "version": tls.version,
+                    "alpn": tls.alpn,
+                    "issuer": tls.issuer,
+                    "dns_names": tls.dns_names,
+                    "self_signed": tls.self_signed,
+                }),
+            },
         };
 
         let key = (

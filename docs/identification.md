@@ -63,7 +63,7 @@ property.
 | HTTP/HTTPS `Server` header | — | — | low | — | Product/version stored as service metadata; only explicit OS hints become evidence |
 | SSH banner | — | — | low | — | OS family only, never exact version |
 | FTP/SMTP banner | — | — | low | — | OS family only; product/version stored as service metadata |
-| TLS certificate | low | — | — | — | Subject organization only; the issuer is a CA, never the device manufacturer; SAN/CN are not property evidence; fingerprint recorded but not yet an identifier |
+| TLS certificate | low | — | — | — | Subject organization only; the issuer is a CA, never the device manufacturer; SAN/CN are not property evidence. The fingerprint is an identity identifier, not a property. |
 | OUI registry | medium | — | — | — | Address-block association, not device ownership or model |
 | TCP/IP stack fingerprint | — | — | — | — | Not implemented; never inferred from TTL alone |
 
@@ -169,7 +169,8 @@ a device property, but service identity and device identity remain separate conc
   not used to assert device manufacturer or model.
 - mDNS resolved services and UPnP descriptions are also persisted as service records so
   the service inventory and the evidence graph agree. HTTP/TLS observations are persisted
-  as observations; the reserved `services.tls_json` column remains unused.
+  as observations, and TLS service records store the certificate and handshake
+  metadata in `services.tls_json`.
 
 ## 5. Independence and aggregation
 
@@ -216,8 +217,9 @@ Full rules are in `docs/data-model.md` section 3. Key points:
 - Ambiguous matches create an `uncertain` link, not a merge.
 - Locally administered MACs are weak identity evidence and never OUI evidence.
 - SSH host keys are reserved identifier kinds but are not captured. A TLS certificate
-  SHA-256 fingerprint is recorded as observation metadata, but it is not yet used as an
-  identity identifier.
+  SHA-256 fingerprint is stored as a `tls_certificate` identifier and links devices within
+  a 14-day window only when the certificate is not self-signed and carries a specific
+  subject. Self-signed or generic certificates are recorded but never merge devices.
 
 ## 7. Unknown reasons
 
@@ -290,7 +292,12 @@ working functionality.
 | 14 | Duplicate hostname on two MACs | No merge; hostname identifier shared with conflict note | No-merge rule implemented; conflict note not yet surfaced |
 | 15 | Malformed SSDP/mDNS fixture | Provider error recorded; no panic; other providers unaffected | Implemented for parsers; provider failures are isolated |
 | 16 | TLS certificate subject organization only | Manufacturer `low`; the CA issuer is never used as manufacturer; model/category stay `unknown` | Implemented and tested |
-| 17 | HTTP `Server: Apache/2.4.58 (Ubuntu)` | OS family `Linux` at `low`; generic `nginx` yields no OS claim | Implemented and tested |
+| 17 | Same TLS fingerprint on two IPs | One device; `tls_certificate` identifier at `medium` confidence | Implemented and tested |
+| 18 | Shared self-signed certificate on two different MACs | Two devices; certificate recorded at `low` confidence with `merge_eligible=false` | Implemented and tested |
+| 19 | Rotated certificate on the same MAC | Same device; the new certificate identifier is added | Implemented and tested |
+| 20 | TLS fingerprint matches device A, MAC matches device B | A wins; the MAC conflict is preserved as an `uncertain` link | Implemented and tested |
+| 21 | TLS fingerprint older than 14 days | Does not link | Implemented and tested |
+| 22 | HTTP `Server: Apache/2.4.58 (Ubuntu)` | OS family `Linux` at `low`; generic `nginx` yields no OS claim | Implemented and tested |
 
 Additional property tests:
 

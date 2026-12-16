@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::Source;
+use crate::domain::{Source, TlsObservation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +53,9 @@ pub struct ServiceRecord {
     pub product: Option<String>,
     pub version: Option<String>,
     pub banner: Option<String>,
+    /// TLS certificate and handshake details, persisted as `services.tls_json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsObservation>,
     pub source: Source,
     pub observed_at_ms: i64,
     pub details: serde_json::Value,

@@ -383,6 +383,7 @@ impl Store {
                 hostnames: Vec::new(),
                 upnp_udns: Vec::new(),
                 mdns_instances: Vec::new(),
+                tls_certificates: Vec::new(),
             });
 
             let Some(kind) = row.get::<_, Option<String>>(4)? else {
@@ -420,6 +421,11 @@ impl Store {
                 "mdns_instance" => {
                     entry
                         .mdns_instances
+                        .push((normalized, identifier_last_seen));
+                }
+                "tls_certificate" => {
+                    entry
+                        .tls_certificates
                         .push((normalized, identifier_last_seen));
                 }
                 _ => {}
@@ -715,11 +721,12 @@ impl Store {
         transaction: &Transaction<'_>,
         service: &ServiceRecord,
     ) -> Result<(), StorageError> {
+        let tls_json = service.tls.as_ref().map(json_string);
         transaction.execute(
             "INSERT OR IGNORE INTO services
              (id, device_id, ip, port, transport, protocol, product, version,
               banner, tls_json, source, observed_at_ms, details_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 service.id.to_string(),
                 service.device_id.to_string(),
@@ -730,6 +737,7 @@ impl Store {
                 service.product,
                 service.version,
                 service.banner,
+                tls_json,
                 service.source.as_str(),
                 service.observed_at_ms,
                 json_string(&service.details)
@@ -1726,7 +1734,7 @@ impl Store {
     fn load_services(&self, device_id: &str) -> Result<Vec<ServiceRecord>, StorageError> {
         let mut statement = self.connection.prepare(
             "SELECT id, device_id, ip, port, transport, protocol, product, version,
-                    banner, source, observed_at_ms, details_json
+                    banner, tls_json, source, observed_at_ms, details_json
              FROM services WHERE device_id = ?1
              ORDER BY observed_at_ms DESC, port ASC",
         )?;
@@ -1749,13 +1757,16 @@ impl Store {
                 product: row.get(6)?,
                 version: row.get(7)?,
                 banner: row.get(8)?,
-                source: row.get::<_, String>(9)?.parse().map_err(
+                tls: row
+                    .get::<_, Option<String>>(9)?
+                    .and_then(|value| serde_json::from_str(&value).ok()),
+                source: row.get::<_, String>(10)?.parse().map_err(
                     |error: crate::domain::DomainError| {
                         rusqlite::Error::InvalidParameterName(error.to_string())
                     },
                 )?,
-                observed_at_ms: row.get(10)?,
-                details: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or(Value::Null),
+                observed_at_ms: row.get(11)?,
+                details: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or(Value::Null),
             })
         })?;
         let mut services = Vec::new();
@@ -2362,7 +2373,7 @@ mod tests {
         Confidence, DnsFlags, DnsMeasurement, DnsOutcome, DnsQuery, DnsRecord, DnsRecordType,
         DnsRecordValue, DnsResponse, DnsResponseCode, DnssecInfo, HostObservation, HostProbe,
         IdentifierKind, IdentifierRecord, InferenceStatus, NetworkContext, ResolverEndpoint,
-        ServiceRecord, Source, Transport, ids::new_id,
+        ServiceRecord, Source, TlsObservation, Transport, ids::new_id,
     };
 
     fn sample_scan() -> ScanResult {
@@ -2516,21 +2527,65 @@ mod tests {
             product: Some("OpenSSH".to_string()),
             version: Some("9.6".to_string()),
             banner: Some("SSH-2.0-OpenSSH_9.6".to_string()),
+            tls: None,
             source: Source::ServiceBanner,
             observed_at_ms: 1_000,
             details: serde_json::json!({ "os_hint": "Ubuntu" }),
         });
+        let sha256 = "ab".repeat(32);
+        scan.services.push(ServiceRecord {
+            id: new_id(),
+            device_id,
+            ip: "192.168.1.10".parse().unwrap(),
+            port: 443,
+            transport: Transport::Tcp,
+            protocol: Some("tls".to_string()),
+            product: Some("Example Devices".to_string()),
+            version: None,
+            banner: Some("CN=device.example, O=Example Devices".to_string()),
+            tls: Some(TlsObservation {
+                port: 443,
+                version: Some("TLSv1.3".to_string()),
+                alpn: Some("http/1.1".to_string()),
+                subject: Some("CN=device.example, O=Example Devices".to_string()),
+                issuer: Some("CN=device.example".to_string()),
+                subject_organization: Some("Example Devices".to_string()),
+                dns_names: vec!["device.example".to_string()],
+                not_before_ms: Some(1_000),
+                not_after_ms: Some(2_000),
+                sha256_fingerprint: Some(sha256.clone()),
+                self_signed: Some(true),
+                source_unit: "tls:192.168.1.10:443".to_string(),
+            }),
+            source: Source::Tls,
+            observed_at_ms: 1_000,
+            details: serde_json::json!({ "self_signed": true }),
+        });
         store.save_scan(&scan).unwrap();
 
         let detail = store.get_device(device_id).unwrap().unwrap();
-        assert_eq!(detail.services.len(), 1);
-        let service = &detail.services[0];
-        assert_eq!(service.port, 22);
+        assert_eq!(detail.services.len(), 2);
+        let service = detail
+            .services
+            .iter()
+            .find(|service| service.port == 22)
+            .unwrap();
         assert_eq!(service.transport, Transport::Tcp);
         assert_eq!(service.protocol.as_deref(), Some("ssh"));
         assert_eq!(service.product.as_deref(), Some("OpenSSH"));
         assert_eq!(service.source, Source::ServiceBanner);
         assert_eq!(service.details["os_hint"], "Ubuntu");
+        assert!(service.tls.is_none());
+
+        let tls_service = detail
+            .services
+            .iter()
+            .find(|service| service.port == 443)
+            .unwrap();
+        let tls = tls_service.tls.as_ref().unwrap();
+        assert_eq!(tls.sha256_fingerprint.as_deref(), Some(sha256.as_str()));
+        assert_eq!(tls.subject_organization.as_deref(), Some("Example Devices"));
+        assert_eq!(tls.self_signed, Some(true));
     }
 
     #[test]
@@ -2563,6 +2618,19 @@ mod tests {
             confidence: Confidence::Medium,
             details: serde_json::json!({}),
         });
+        let certificate = "ab".repeat(32);
+        device.identifiers.push(IdentifierRecord {
+            id: new_id(),
+            device_id,
+            kind: IdentifierKind::TlsCertificate,
+            value: certificate.clone(),
+            normalized: certificate.clone(),
+            source: Source::Tls,
+            first_seen_ms: 1_000,
+            last_seen_ms: 1_000,
+            confidence: Confidence::Medium,
+            details: serde_json::json!({ "merge_eligible": true }),
+        });
         store.save_scan(&scan).unwrap();
 
         let existing = store
@@ -2578,6 +2646,12 @@ mod tests {
                 .mdns_instances
                 .iter()
                 .any(|(value, _)| value == "living room._airplay._tcp.local.")
+        );
+        assert!(
+            loaded
+                .tls_certificates
+                .iter()
+                .any(|(value, _)| value == &certificate)
         );
     }
 

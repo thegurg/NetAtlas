@@ -127,6 +127,7 @@ pub struct ServiceRecord {
     pub product: Option<String>,
     pub version: Option<String>,
     pub banner: Option<String>,
+    pub tls: Option<TlsObservation>,   // persisted as services.tls_json
     pub source: Source,
     pub observed_at_ms: i64,
     pub details: serde_json::Value,
@@ -137,6 +138,8 @@ pub enum ProtocolObservation {
     Upnp(UpnpObservation),
     Netbios(NetbiosObservation),
     Service(ServiceObservation),
+    Http(HttpObservation),
+    Tls(TlsObservation),
 }
 
 pub struct DeviceSessionSnapshot {
@@ -181,10 +184,10 @@ pub enum Source {
 }
 ```
 
-Phase 2 emits `Ip`, `Mac`, `DnsName`, `NetbiosName`, `MdnsInstance`, and `UpnpUdn`
-identifiers and the sources `NeighborTable`, `IcmpEcho`, `TcpProbe`, `ReverseDns`,
-`Mdns`, `Ssdp`, `Netbios`, `ServiceBanner`, and `OuiRegistry`. `SshHostKey` and
-`TlsCertificate` are reserved for later phases.
+Phase 2 emits `Ip`, `Mac`, `DnsName`, `NetbiosName`, `MdnsInstance`, `UpnpUdn`, and
+`TlsCertificate` identifiers and the sources `NeighborTable`, `IcmpEcho`, `TcpProbe`,
+`ReverseDns`, `Mdns`, `Ssdp`, `Netbios`, `ServiceBanner`, `Http`, `Tls`, and `OuiRegistry`.
+`SshHostKey` is reserved for a later phase.
 
 ## 3. Identity model
 
@@ -200,13 +203,14 @@ duplicate hostnames), so `(kind, normalized)` is not unique. Queries select by
 Phase 2 implements a deliberately conservative subset. When a host observation is
 resolved, the rules are applied in this order:
 
-1. **Strong identifier in the current scan** — a UPnP UDN or mDNS instance name
-   observed on two addresses in one scan is one device.
-2. **Strong identifier in history** — a UDN or mDNS instance matching a stored device
-   within the strong-identifier freshness window links to that device before MAC
-   matching. This preserves identity across address and randomized-MAC changes. If the
-   strong identifier and the MAC match different stored devices, the strong identifier
-   wins and the MAC conflict is recorded as an `uncertain` link with basis
+1. **Strong identifier in the current scan** — a UPnP UDN, mDNS instance name, or
+   mergeable TLS certificate fingerprint observed on two addresses in one scan is one
+   device.
+2. **Strong identifier in history** — a UDN, mDNS instance, or mergeable TLS certificate
+   fingerprint matching a stored device within its freshness window links to that device
+   before MAC matching. This preserves identity across address and randomized-MAC changes.
+   If the strong identifier and the MAC match different stored devices, the strong
+   identifier wins and the MAC conflict is recorded as an `uncertain` link with basis
    `strong_identifier_conflict`.
 3. **Same MAC in the current scan** — two addresses observed with the same MAC in one
    scan are one device.
@@ -230,8 +234,11 @@ resolved, the rules are applied in this order:
 UPnP UDNs and mDNS instance names are self-reported, but they are intended to be stable
 and are more specific than a hostname. A UDN is recorded with `high` identifier
 confidence; an mDNS instance with `medium`. SSH host-key fingerprints are part of the
-design but are not observed yet. A TLS certificate SHA-256 fingerprint is recorded on
-the observation, but it is not yet stored as a `tls_certificate` identifier.
+design but are not observed yet. A TLS certificate SHA-256 fingerprint is stored as a
+`tls_certificate` identifier with `medium` confidence when it may link devices, and with
+`low` confidence otherwise. Self-signed certificates and certificates with no subject
+organization and no subject alternative name are often shared defaults; they are
+recorded but never used to merge devices.
 
 ### 3.3 Locally administered MAC addresses
 
@@ -577,8 +584,8 @@ CREATE TABLE services (
 );
 CREATE INDEX idx_services_device ON services(device_id, observed_at_ms);
 
--- tls_json is reserved. HTTP/TLS evidence is currently persisted as observations
--- (with the certificate fields in the observation value), not as service records.
+-- tls_json holds the presented certificate and handshake metadata for TLS
+-- service records; it is NULL for other protocols.
 
 CREATE TABLE oui_sources (
     id             TEXT PRIMARY KEY,
@@ -746,6 +753,7 @@ Freshness windows used by identification:
 | Hostname | 7 days (marked stale sooner if contradicted) |
 | NetBIOS name | 7 days |
 | UPnP UDN / mDNS instance / host key | 30 days |
+| TLS certificate fingerprint | 14 days (only non-self-signed, specific certificates link) |
 | Service banner | 24 hours |
 | mDNS / UPnP description fields | 30 days |
 | Inventory stale display | 24 hours (overridable with `--stale-after-ms`) |

@@ -471,8 +471,10 @@ because `ring` is already in the dependency tree, it is pure Rust on Linux, and 
 a native OpenSSL build dependency. Certificate verification is intentionally replaced by
 an accept-any verifier: NetAtlas records the presented certificate as evidence and never
 treats it as a trusted identity. Only response headers are read, no credentials are sent,
-and redirects are not followed. A certificate fingerprint is not yet an identity
-identifier.
+and redirects are not followed. A certificate fingerprint is stored as a
+`tls_certificate` identifier, but it links devices only when the certificate is not
+self-signed and has a specific subject or SAN; shared default certificates never merge
+devices.
 
 ## 11. Known limitations to design around
 
@@ -504,8 +506,8 @@ identifier.
   plain HTTP descriptions being reachable; NetBIOS is often disabled or filtered. A
   provider that ran and found nothing is `no_evidence`, not proof of absence.
 - Service probing covers a small plain-text port set; HTTP/TLS probing covers 80, 443,
-  8080, and 8443. SSH host keys are not captured. A TLS certificate fingerprint is
-  recorded but not yet used as an identity identifier.
+  8080, and 8443. SSH host keys are not captured. TLS certificate fingerprints link
+  devices only for non-self-signed, specific certificates.
 - A provider failure makes the session `partial`; it does not imply that the failed
   method found nothing.
 

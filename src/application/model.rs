@@ -168,6 +168,7 @@ pub struct ExistingDevice {
     pub hostnames: Vec<(String, i64)>,
     pub upnp_udns: Vec<(String, i64)>,
     pub mdns_instances: Vec<(String, i64)>,
+    pub tls_certificates: Vec<(String, i64)>,
 }
 
 /// A persisted scan session, without its full observation payload.
