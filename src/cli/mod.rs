@@ -380,10 +380,26 @@ enum ExportCommand {
 enum MonitorCommand {
     /// Run a discovery scan as a monitored check and record derived network events.
     Scan(MonitorScanArgs),
+    /// Run a DNS check as a monitored check and record derived network events.
+    Dns(MonitorDnsArgs),
     /// List recorded monitor runs.
     Runs(MonitorRunsArgs),
     /// List recorded network events.
     Events(MonitorEventsArgs),
+}
+
+#[derive(Debug, Args)]
+struct MonitorDnsArgs {
+    /// Name to resolve.
+    name: String,
+    #[command(flatten)]
+    options: DnsOptionsArgs,
+    /// Repeat the DNS check every N seconds until cancelled.
+    #[arg(long, value_name = "SECONDS")]
+    interval_seconds: Option<u64>,
+    /// Maximum number of check iterations (default: unlimited when interval is set, 1 otherwise).
+    #[arg(long, value_name = "N")]
+    iterations: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -1263,6 +1279,7 @@ fn discover_args_to_options(
 async fn run_monitor(command: MonitorCommand, config: &Config, json_output: bool) -> Result<i32> {
     match command {
         MonitorCommand::Scan(args) => run_monitor_scan(args, config, json_output).await,
+        MonitorCommand::Dns(args) => run_monitor_dns(args, config, json_output).await,
         MonitorCommand::Runs(args) => run_monitor_runs(args, config, json_output),
         MonitorCommand::Events(args) => run_monitor_events(args, config, json_output),
     }
@@ -1358,6 +1375,107 @@ async fn run_monitor_scan(
         }))?;
     }
     Ok(last_code)
+}
+
+async fn run_monitor_dns(args: MonitorDnsArgs, config: &Config, json_output: bool) -> Result<i32> {
+    let options = match prepare_dns_options(&args.name, &args.options, config, false) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return Ok(EXIT_USAGE);
+        }
+    };
+    if let Some(interval) = args.interval_seconds
+        && interval == 0
+    {
+        eprintln!("error: --interval-seconds must be greater than zero");
+        return Ok(EXIT_USAGE);
+    }
+    let iterations = args.iterations.unwrap_or_else(|| {
+        if args.interval_seconds.is_some() {
+            usize::MAX
+        } else {
+            1
+        }
+    });
+    if iterations == 0 {
+        eprintln!("error: --iterations must be greater than zero");
+        return Ok(EXIT_USAGE);
+    }
+
+    let cancel = CancellationToken::new();
+    install_cancel_handler(&cancel);
+    let mut last_code = EXIT_OK;
+    let mut iteration_results = Vec::new();
+
+    for index in 0..iterations {
+        if cancel.is_cancelled() {
+            last_code = EXIT_PARTIAL;
+            break;
+        }
+        let mut store = Store::open(&config.db_path)?;
+        match monitor::run_dns_once(&mut store, options.clone(), cancel.clone()).await {
+            Ok(result) => {
+                last_code = monitor_run_exit_code(result.run.status);
+                if json_output {
+                    iteration_results.push(json!({
+                        "run": result.run,
+                        "events": result.events,
+                        "measurements": result.measurements,
+                    }));
+                } else {
+                    print_monitor_dns_result(&result);
+                }
+            }
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                last_code = EXIT_OPERATIONAL;
+                if json_output {
+                    iteration_results.push(json!({ "error": error.to_string() }));
+                }
+            }
+        }
+
+        if index + 1 >= iterations || cancel.is_cancelled() {
+            break;
+        }
+        if let Some(interval) = args.interval_seconds {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    last_code = EXIT_PARTIAL;
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+            }
+        }
+    }
+
+    if json_output {
+        print_json(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "monitor_dns": {
+                "iterations": iteration_results.len(),
+                "results": iteration_results,
+            }
+        }))?;
+    }
+    Ok(last_code)
+}
+
+fn print_monitor_dns_result(result: &monitor::DnsMonitorResult) {
+    println!(
+        "DNS monitor run {} {} ({} measurement(s), {} event(s))",
+        result.run.id,
+        result.run.status.as_str(),
+        result.measurements.len(),
+        result.events.len()
+    );
+    if let Some(summary) = &result.run.summary {
+        println!("  summary: {summary}");
+    }
+    for event in &result.events {
+        println!("  [{}] {}", event.severity.as_str(), event.message);
+    }
 }
 
 fn run_monitor_runs(args: MonitorRunsArgs, config: &Config, json_output: bool) -> Result<i32> {

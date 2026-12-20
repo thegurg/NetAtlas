@@ -39,6 +39,7 @@ pub enum View {
     Monitoring,
     History,
     Transfer,
+    Settings,
 }
 
 impl View {
@@ -53,10 +54,11 @@ impl View {
             Self::Monitoring => "Monitoring",
             Self::History => "History/Changes",
             Self::Transfer => "Transfer",
+            Self::Settings => "Settings",
         }
     }
 
-    pub fn all() -> [View; 9] {
+    pub fn all() -> [View; 10] {
         [
             Self::Dashboard,
             Self::Devices,
@@ -67,6 +69,7 @@ impl View {
             Self::Monitoring,
             Self::History,
             Self::Transfer,
+            Self::Settings,
         ]
     }
 }
@@ -1009,6 +1012,7 @@ impl App {
             KeyCode::Char('7') => self.set_view(View::Monitoring),
             KeyCode::Char('8') => self.set_view(View::History),
             KeyCode::Char('9') => self.set_view(View::Transfer),
+            KeyCode::Char('0') => self.set_view(View::Settings),
             KeyCode::Char('/') => {
                 self.input_mode = InputMode::Filter;
                 self.status =

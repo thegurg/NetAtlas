@@ -60,6 +60,7 @@ netatlas export csv --output ./devices.csv
 netatlas import json --input ./netatlas-export.json --dry-run
 netatlas import json --input ./netatlas-export.json
 netatlas monitor scan [--target 192.168.1.0/24] [--interval-seconds 300]
+netatlas monitor dns example.com [--type A] [--resolver 1.1.1.1] [--interval-seconds 300]
 netatlas monitor runs [--kind scan]
 netatlas monitor events [--run <uuid>] [--severity change]
 netatlas tui
@@ -242,9 +243,10 @@ binary and imported on first open.
   merges sessions and device identity graphs by stable ID: existing content is never
   overwritten, and differences (scope, snapshot content, labels, identifiers) are reported
   as conflicts. Use `db backup/restore` for byte-exact restoration.
-- Opt-in scan monitoring is implemented (`monitor scan`/`runs`/`events`) with persisted
-  runs and scan-derived change events; scheduled DNS monitoring checks and richer automated
-  monitoring jobs are not implemented yet.
+- Opt-in monitoring is implemented for scans and DNS (`monitor scan`/`monitor dns`/
+  `runs`/`events`), with persisted runs, scan-derived change events, and DNS answer/
+  rcode-change events (interval repetition supported); richer automated monitoring jobs
+  are not implemented yet.
 - The TUI (`netatlas tui`) provides dashboard, devices (filter/search/sort, stale toggle),
   device detail (evidence/inferences/identifiers/services), map (logical segment view),
   DNS and route history, monitoring runs/events, history/changes, and an import/export

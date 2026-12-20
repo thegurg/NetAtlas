@@ -401,8 +401,8 @@ Implemented in this slice:
 
 Remaining Phase 6 work:
 
-- Scheduled DNS monitoring checks, richer event taxonomy/jobs, and additional
-  change-detection automation beyond scan-derived events.
+- Richer event taxonomy/jobs and additional change-detection automation beyond
+  scan- and DNS-derived events.
 
 ### Phase 7 — TUI (implemented slice)
 

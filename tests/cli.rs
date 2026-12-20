@@ -807,3 +807,78 @@ fn monitor_runs_and_events_empty() {
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["network_events"], Value::Array(Vec::new()));
 }
+
+#[test]
+fn monitor_dns_records_a_run_and_first_observation() {
+    let (port, server) = spawn_dns_server("192.0.2.1");
+    let (dir, mut command, _db) = command();
+    let resolver = format!("127.0.0.1:{port}");
+    let output = command
+        .args([
+            "monitor",
+            "dns",
+            "example.test",
+            "--type",
+            "A",
+            "--resolver",
+            &resolver,
+            "--timeout-ms",
+            "1000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    let result = &value["monitor_dns"]["results"][0];
+    assert_eq!(result["run"]["kind"], "dns");
+    assert_eq!(result["run"]["status"], "completed");
+    assert_eq!(
+        result["measurements"][0]["response"]["answers"][0]["value"]["address"],
+        "192.0.2.1"
+    );
+    assert!(
+        result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "dns_first_observation")
+    );
+
+    // The run and its event are persisted and listable.
+    let (mut command, _) = command_in(&dir);
+    let output = command
+        .args(["monitor", "runs", "--kind", "dns", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(runs["monitor_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(runs["monitor_runs"][0]["kind"], "dns");
+
+    let (mut command, _) = command_in(&dir);
+    let output = command
+        .args(["monitor", "events", "--severity", "info", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        events["network_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "dns_first_observation")
+    );
+}

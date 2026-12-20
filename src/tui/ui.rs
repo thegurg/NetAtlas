@@ -32,6 +32,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         View::Monitoring => draw_monitoring(frame, app, chunks[1]),
         View::History => draw_history(frame, app, chunks[1]),
         View::Transfer => draw_transfer(frame, app, chunks[1]),
+        View::Settings => draw_settings(frame, app, chunks[1]),
     }
     draw_status(frame, app, chunks[2]);
 }
@@ -64,7 +65,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             "Edit the import path | Enter: dry-run preview | Esc: cancel"
         }
         InputMode::Normal => {
-            "q quit | r refresh | Tab/1-8 views | / filter | o sort | s stale | d scan | m monitor | n dns | t route | x cancel | ↑↓/jk/Pg scroll | Enter detail | Esc back"
+            "q quit | r refresh | Tab/1-9/0 views | / filter | o sort | s stale | d scan | m monitor | n dns | t route | x cancel | ↑↓/jk/Pg scroll | Enter detail | Esc back"
         }
     };
     let status_line = match app.input_mode {
@@ -894,6 +895,65 @@ fn draw_transfer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(p, area);
 }
 
+fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
+    let config = &app.config;
+    let lines = vec![
+        Line::from(Span::styled(
+            "Configuration",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("Database:     {}", config.db_path.display())),
+        Line::from(format!(
+            "Config file:  {}",
+            config.config_file_path().display()
+        )),
+        Line::from(format!(
+            "Config dir:   {}",
+            config.paths.config_dir.display()
+        )),
+        Line::from(format!("Data dir:     {}", config.paths.data_dir.display())),
+        Line::from(format!(
+            "Limits:       max_hosts={} concurrency={} timeout={}ms dns_timeout={}ms",
+            config.max_hosts, config.concurrency, config.timeout_ms, config.dns_timeout_ms
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Keybindings",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  q / Ctrl-C      quit"),
+        Line::from("  Tab / 1-9 / 0   switch view"),
+        Line::from("  r               refresh all data"),
+        Line::from("  /               filter lists (Enter/Esc to apply)"),
+        Line::from("  o               toggle sort (newest / name)"),
+        Line::from("  s               stale devices only"),
+        Line::from("  d               discovery scan"),
+        Line::from("  m               monitored scan"),
+        Line::from("  n               DNS query"),
+        Line::from("  t               route trace"),
+        Line::from("  x               cancel running action"),
+        Line::from("  e               export JSON"),
+        Line::from("  i               import preview"),
+        Line::from("  f / a           toggle full merge / apply preview (Transfer)"),
+        Line::from("  ↑↓/jk/Pg        select or scroll"),
+        Line::from("  Enter / Esc     open detail / go back"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Editing settings from the TUI is not implemented: edit the config file and restart.",
+            Style::default().add_modifier(Modifier::DIM),
+        )),
+    ];
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Settings / About (read-only, ↑↓ scroll)"),
+        )
+        .wrap(Wrap { trim: false })
+        .scroll((app.scroll, 0));
+    frame.render_widget(p, area);
+}
+
 fn freshness_label(d: &crate::domain::DeviceSummary) -> &'static str {
     if d.freshness.is_stale() {
         "stale"
@@ -1214,5 +1274,18 @@ mod tests {
         // The detail pane shows the full fingerprints, not just the brief.
         assert!(rendered.contains(&"cc".repeat(32)));
         assert!(rendered.contains(&"dd".repeat(32)));
+    }
+
+    #[test]
+    fn settings_view_shows_config_and_keybindings() {
+        let mut app = app();
+        app.view = View::Settings;
+        let rendered = render(&app);
+        assert!(rendered.contains("Configuration"));
+        assert!(rendered.contains("Database:"));
+        assert!(rendered.contains("netatlas.db"));
+        assert!(rendered.contains("Keybindings"));
+        assert!(rendered.contains("discovery scan"));
+        assert!(rendered.contains("not implemented"));
     }
 }
