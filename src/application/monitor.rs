@@ -325,6 +325,11 @@ pub async fn run_scan_once(
                     "hostname_changed",
                     "Device hostname changed",
                 ),
+                crate::domain::ChangeKind::CertificateChanged => (
+                    EventSeverity::Change,
+                    "certificate_changed",
+                    "Device TLS certificate changed",
+                ),
                 crate::domain::ChangeKind::InferenceChanged => (
                     EventSeverity::Info,
                     "inference_changed",

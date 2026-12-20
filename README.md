@@ -147,7 +147,8 @@ between them. `netatlas map` groups devices by the recorded IP segment containin
 most recent address.
 
 Change kinds are `new_device`, `not_observed`, `ip_changed`, `mac_changed`,
-`hostname_changed`, and `inference_changed`. `not_observed` means the device was absent
+`hostname_changed`, `certificate_changed`, and `inference_changed`. `not_observed` means
+the device was absent
 from that scan; it is never a claim that the device is offline. Comparisons are only made
 when the interface and target match, and partial scans are labelled because a failed
 provider can hide devices.

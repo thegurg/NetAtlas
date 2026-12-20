@@ -167,6 +167,7 @@ pub struct App {
     pub monitor_runs: Vec<MonitorRunRow>,
     pub network_events_all: Vec<NetworkEventRow>,
     pub network_events: Vec<NetworkEventRow>,
+    pub selected_event: usize,
     pub segment_map: Option<SegmentMap>,
     pub change_report: Option<ChangeReport>,
 
@@ -210,6 +211,7 @@ impl App {
             monitor_runs: Vec::new(),
             network_events_all: Vec::new(),
             network_events: Vec::new(),
+            selected_event: 0,
             segment_map: None,
             change_report: None,
             running_action: None,
@@ -828,6 +830,11 @@ impl App {
                 .network_events
                 .sort_by(|a, b| a.message.cmp(&b.message)),
         }
+        if self.network_events.is_empty() {
+            self.selected_event = 0;
+        } else if self.selected_event >= self.network_events.len() {
+            self.selected_event = self.network_events.len() - 1;
+        }
     }
 
     /// Short hint for list titles: active filter and sort order.
@@ -1154,6 +1161,10 @@ impl App {
             if self.view == View::DeviceDetail {
                 self.load_selected_device_detail();
             }
+        } else if self.view == View::Monitoring && !self.network_events.is_empty() {
+            let len = self.network_events.len() as i32;
+            let next = (self.selected_event as i32 + delta).clamp(0, len - 1) as usize;
+            self.selected_event = next;
         } else {
             // Scroll for text-heavy views
             let next = (self.scroll as i32 + delta).max(0) as u16;
@@ -1295,6 +1306,32 @@ mod tests {
         app.apply_filter();
         assert_eq!(app.network_events.len(), 1);
         assert_eq!(app.network_events[0].message, "beta event");
+    }
+
+    #[test]
+    fn monitoring_selection_moves_and_clamps() {
+        let mut app = app();
+        app.view = View::Monitoring;
+        app.network_events_all = vec![
+            event_row("beta event", 2_000),
+            event_row("alpha event", 1_000),
+        ];
+        app.apply_filter();
+        assert_eq!(app.selected_event, 0);
+
+        app.handle_event(key(KeyCode::Down));
+        assert_eq!(app.selected_event, 1);
+        app.handle_event(key(KeyCode::Down));
+        assert_eq!(app.selected_event, 1); // clamped at the last event
+        app.handle_event(key(KeyCode::Up));
+        assert_eq!(app.selected_event, 0);
+
+        // Filtering out the selected row clamps the selection.
+        app.selected_event = 1;
+        app.filter = "beta".to_string();
+        app.apply_filter();
+        assert_eq!(app.network_events.len(), 1);
+        assert_eq!(app.selected_event, 0);
     }
 
     #[test]

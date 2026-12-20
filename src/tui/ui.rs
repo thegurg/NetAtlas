@@ -6,7 +6,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, Tabs, Wrap};
 
-use crate::domain::InferenceStatus;
+use crate::domain::{ChangeKind, InferenceStatus};
+use crate::infrastructure::storage::NetworkEventRow;
 
 use super::app::{App, InputMode, PromptPurpose, View};
 
@@ -592,7 +593,11 @@ fn draw_routes(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_monitoring(frame: &mut Frame, app: &App, area: Rect) {
     let rows_layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Percentage(35),
+            Constraint::Percentage(25),
+        ])
         .split(area);
 
     let run_rows: Vec<Row> = app
@@ -653,14 +658,27 @@ fn draw_monitoring(frame: &mut Frame, app: &App, area: Rect) {
         .network_events
         .iter()
         .take(200)
-        .map(|e| {
-            Row::new(vec![
+        .enumerate()
+        .map(|(index, e)| {
+            let mut message = e.message.clone();
+            if e.kind == "certificate_changed"
+                && let Ok(details) = serde_json::from_str::<serde_json::Value>(&e.details_json)
+                && let Some(brief) = certificate_change_brief(&details)
+            {
+                message.push_str(&format!(" [{brief}]"));
+            }
+            let row = Row::new(vec![
                 Cell::from(crate::domain::time::format_short(e.observed_at_ms)),
                 Cell::from(e.severity.clone()),
                 Cell::from(e.kind.clone()),
                 Cell::from(e.subject_type.clone().unwrap_or_else(|| "-".into())),
-                Cell::from(e.message.clone()),
-            ])
+                Cell::from(message),
+            ]);
+            if index == app.selected_event {
+                row.style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                row
+            }
         })
         .collect();
     let events_table = if ev_rows.is_empty() {
@@ -701,6 +719,51 @@ fn draw_monitoring(frame: &mut Frame, app: &App, area: Rect) {
         app.list_hint()
     )));
     frame.render_widget(events_table, rows_layout[1]);
+
+    let detail_lines = match app.network_events.get(app.selected_event) {
+        Some(event) => event_detail_lines(event),
+        None => vec![Line::from("No network events recorded.")],
+    };
+    let detail = Paragraph::new(detail_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Event Detail (↑↓ select)"),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(detail, rows_layout[2]);
+}
+
+fn event_detail_lines(event: &NetworkEventRow) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(format!(
+            "Kind: {}   Severity: {}",
+            event.kind, event.severity
+        )),
+        Line::from(format!(
+            "Subject: {} {}",
+            event.subject_type.as_deref().unwrap_or("-"),
+            event.subject_id.as_deref().unwrap_or("-")
+        )),
+        Line::from(format!(
+            "Observed: {}",
+            crate::domain::time::format_short(event.observed_at_ms)
+        )),
+        Line::from(format!("Message: {}", event.message)),
+    ];
+    if let Ok(details) = serde_json::from_str::<serde_json::Value>(&event.details_json)
+        && !details.is_null()
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from("Details:"));
+        for line in serde_json::to_string_pretty(&details)
+            .unwrap_or_default()
+            .lines()
+        {
+            lines.push(Line::from(line.to_string()));
+        }
+    }
+    lines
 }
 
 fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
@@ -733,12 +796,18 @@ fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             lines.push(Line::from(format!("Events: {}", report.events.len())));
             for ev in &report.events {
-                lines.push(Line::from(format!(
+                let mut line = format!(
                     "  - [{}] device {}: {}",
                     ev.kind.as_str(),
                     ev.device_id,
                     ev.summary
-                )));
+                );
+                if ev.kind == ChangeKind::CertificateChanged
+                    && let Some(brief) = certificate_change_brief(&ev.details)
+                {
+                    line.push_str(&format!(" [{brief}]"));
+                }
+                lines.push(Line::from(line));
             }
         }
     } else {
@@ -874,5 +943,276 @@ fn json_detail(details: &serde_json::Value, key: &str) -> String {
         Some(serde_json::Value::String(value)) => value.clone(),
         Some(serde_json::Value::Null) | None => "-".to_string(),
         Some(value) => value.to_string(),
+    }
+}
+
+/// Short "previous -> current" summary for a `certificate_changed` event.
+fn certificate_change_brief(details: &serde_json::Value) -> Option<String> {
+    let previous = certificate_list(details.get("previous"));
+    let current = certificate_list(details.get("current"));
+    if previous.is_empty() && current.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} -> {}",
+        certificates_label(&previous),
+        certificates_label(&current)
+    ))
+}
+
+fn certificate_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|value| value.as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str())
+                .map(|value| value.chars().take(8).collect())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn certificates_label(values: &[String]) -> String {
+    if values.is_empty() {
+        "none".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use uuid::Uuid;
+
+    use super::draw;
+    use crate::application::inventory::ChangeReport;
+    use crate::application::model::{ScanScope, SessionRecord, SessionStatus};
+    use crate::config::{Config, Paths};
+    use crate::domain::{
+        ChangeKind, Confidence, DeviceChange, DeviceDetail, DeviceSummary, Freshness,
+        IdentifierKind, IdentifierRecord, InferenceStatus, InferenceView, ServiceRecord, Source,
+        TlsObservation, Transport, UnknownReason, ids::new_id,
+    };
+    use crate::infrastructure::storage::NetworkEventRow;
+    use crate::tui::app::{App, View};
+
+    fn app() -> App {
+        let config = Config {
+            paths: Paths {
+                config_dir: std::path::PathBuf::from("/tmp/netatlas-config"),
+                data_dir: std::path::PathBuf::from("/tmp/netatlas-data"),
+            },
+            db_path: std::path::PathBuf::from("/tmp/netatlas-data/netatlas.db"),
+            max_hosts: 1_024,
+            concurrency: 8,
+            timeout_ms: 1_000,
+            dns_timeout_ms: 1_500,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(config, tx).unwrap()
+    }
+
+    fn unknown_view() -> InferenceView {
+        InferenceView {
+            value: None,
+            confidence: Confidence::Unknown,
+            status: InferenceStatus::Unknown,
+            unknown_reason: Some(UnknownReason::NoEvidence),
+            rationale: "test fixture".to_string(),
+        }
+    }
+
+    fn summary(id: Uuid) -> DeviceSummary {
+        DeviceSummary {
+            id,
+            label: None,
+            ips: vec!["192.168.1.10".to_string()],
+            macs: Vec::new(),
+            hostnames: Vec::new(),
+            manufacturer: unknown_view(),
+            category: unknown_view(),
+            os: unknown_view(),
+            model: unknown_view(),
+            first_seen_ms: 1_000,
+            last_seen_ms: 2_000,
+            last_session_id: None,
+            freshness: Freshness::new(2_000, 2_000, 60_000),
+        }
+    }
+
+    fn tls_observation() -> TlsObservation {
+        TlsObservation {
+            port: 443,
+            version: Some("TLSv1.3".to_string()),
+            alpn: Some("http/1.1".to_string()),
+            subject: Some("CN=device.example, O=Example Devices".to_string()),
+            issuer: Some("CN=device.example".to_string()),
+            subject_organization: Some("Example Devices".to_string()),
+            dns_names: vec!["device.example".to_string()],
+            not_before_ms: None,
+            not_after_ms: None,
+            sha256_fingerprint: Some("ab".repeat(32)),
+            self_signed: Some(true),
+            source_unit: "tls:192.168.1.10:443".to_string(),
+        }
+    }
+
+    fn detail(id: Uuid) -> DeviceDetail {
+        DeviceDetail {
+            summary: summary(id),
+            identifiers: vec![IdentifierRecord {
+                id: new_id(),
+                device_id: id,
+                kind: IdentifierKind::TlsCertificate,
+                value: "ab".repeat(32),
+                normalized: "ab".repeat(32),
+                source: Source::Tls,
+                first_seen_ms: 1_000,
+                last_seen_ms: 2_000,
+                confidence: Confidence::Low,
+                details: serde_json::json!({
+                    "port": 443,
+                    "subject": "CN=device.example, O=Example Devices",
+                    "issuer": "CN=device.example",
+                    "self_signed": true,
+                    "merge_eligible": false,
+                }),
+            }],
+            evidence: Vec::new(),
+            observations: Vec::new(),
+            inferences: Vec::new(),
+            links: Vec::new(),
+            services: vec![ServiceRecord {
+                id: new_id(),
+                device_id: id,
+                ip: "192.168.1.10".parse().unwrap(),
+                port: 443,
+                transport: Transport::Tcp,
+                protocol: Some("https".to_string()),
+                product: Some("Example Devices".to_string()),
+                version: None,
+                banner: Some("nginx/1.24.0".to_string()),
+                tls: Some(tls_observation()),
+                source: Source::Http,
+                observed_at_ms: 1_000,
+                details: serde_json::json!({}),
+            }],
+        }
+    }
+
+    fn render(app: &App) -> String {
+        let backend = TestBackend::new(260, 80);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer
+            .content()
+            .chunks(width)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn detail_app() -> App {
+        let id = new_id();
+        let mut app = app();
+        app.view = View::DeviceDetail;
+        app.devices = vec![summary(id)];
+        app.selected_device = 0;
+        app.device_detail = Some(detail(id));
+        app
+    }
+
+    #[test]
+    fn device_detail_renders_certificate_identity_details() {
+        let rendered = render(&detail_app());
+        assert!(rendered.contains("tls_certificate"));
+        assert!(rendered.contains("port=443"));
+        assert!(rendered.contains("merge_eligible=false"));
+        assert!(rendered.contains("self_signed=true"));
+    }
+
+    #[test]
+    fn device_detail_renders_tls_service_metadata() {
+        let rendered = render(&detail_app());
+        assert!(rendered.contains("https"));
+        assert!(rendered.contains("TLSv1.3"));
+        assert!(rendered.contains("alpn=http/1.1"));
+        assert!(rendered.contains("subject=CN=device.example, O=Example Devices"));
+    }
+
+    fn session(id: Uuid) -> SessionRecord {
+        SessionRecord {
+            id,
+            scope: ScanScope {
+                interface: Some("eth0".to_string()),
+                target: Some("192.168.1.0/24".to_string()),
+                candidate_count: 254,
+                discovered_count: 1,
+            },
+            methods: Vec::new(),
+            started_at_ms: 1_000,
+            finished_at_ms: Some(2_000),
+            status: SessionStatus::Completed,
+            errors: Vec::new(),
+            device_count: 1,
+        }
+    }
+
+    #[test]
+    fn history_renders_certificate_change_details() {
+        let mut app = app();
+        app.view = View::History;
+        app.change_report = Some(ChangeReport {
+            current: session(Uuid::from_u128(2)),
+            previous: Some(session(Uuid::from_u128(1))),
+            comparable: true,
+            note: None,
+            events: vec![DeviceChange {
+                session_id: Uuid::from_u128(2),
+                device_id: Uuid::from_u128(3),
+                kind: ChangeKind::CertificateChanged,
+                summary: "TLS certificates changed from none to bb".to_string(),
+                details: serde_json::json!({
+                    "previous": ["aa".repeat(32)],
+                    "current": ["bb".repeat(32)],
+                }),
+                observed_at_ms: 3_000,
+            }],
+        });
+        let rendered = render(&app);
+        assert!(rendered.contains("certificate_changed"));
+        assert!(rendered.contains("aaaaaaaa -> bbbbbbbb"));
+    }
+
+    #[test]
+    fn monitoring_renders_certificate_change_details() {
+        let mut app = app();
+        app.view = View::Monitoring;
+        app.network_events = vec![NetworkEventRow {
+            id: "event-1".to_string(),
+            run_id: None,
+            kind: "certificate_changed".to_string(),
+            severity: "change".to_string(),
+            subject_type: Some("device".to_string()),
+            subject_id: Some(Uuid::from_u128(3).to_string()),
+            message: "Device TLS certificate changed".to_string(),
+            details_json: serde_json::json!({
+                "previous": ["cc".repeat(32)],
+                "current": ["dd".repeat(32)],
+            })
+            .to_string(),
+            observed_at_ms: 3_000,
+        }];
+        let rendered = render(&app);
+        assert!(rendered.contains("Device TLS certificate changed"));
+        assert!(rendered.contains("cccccccc -> dddddddd"));
+        // The detail pane shows the full fingerprints, not just the brief.
+        assert!(rendered.contains(&"cc".repeat(32)));
+        assert!(rendered.contains(&"dd".repeat(32)));
     }
 }

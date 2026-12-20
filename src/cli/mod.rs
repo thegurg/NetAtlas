@@ -2559,6 +2559,17 @@ fn print_history(history: &DeviceHistory) {
             .sessions
             .iter()
             .map(|entry| {
+                let certificates = if entry.snapshot.tls_certificates.is_empty() {
+                    "-".to_string()
+                } else {
+                    entry
+                        .snapshot
+                        .tls_certificates
+                        .iter()
+                        .map(|value| value.chars().take(8).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 vec![
                     short_id(entry.session.id),
                     format_short(entry.session.started_at_ms),
@@ -2566,6 +2577,7 @@ fn print_history(history: &DeviceHistory) {
                     join_or_dash(&entry.snapshot.ips),
                     join_or_dash(&entry.snapshot.macs),
                     join_or_dash(&entry.snapshot.hostnames),
+                    certificates,
                     snapshot_inference(&entry.snapshot, Property::Manufacturer),
                     snapshot_inference(&entry.snapshot, Property::Category),
                     snapshot_inference(&entry.snapshot, Property::Os),
@@ -2581,6 +2593,7 @@ fn print_history(history: &DeviceHistory) {
                 "ADDRESSES",
                 "MACS",
                 "HOSTNAMES",
+                "TLS CERTS",
                 "MANUFACTURER",
                 "CATEGORY",
                 "OS",

@@ -83,6 +83,9 @@ pub struct DeviceSessionSnapshot {
     pub ips: Vec<String>,
     pub macs: Vec<String>,
     pub hostnames: Vec<String>,
+    /// TLS certificate SHA-256 fingerprints observed in the session.
+    #[serde(default)]
+    pub tls_certificates: Vec<String>,
     pub inferences: Vec<InferenceSnapshot>,
 }
 
@@ -116,6 +119,7 @@ pub enum ChangeKind {
     IpChanged,
     MacChanged,
     HostnameChanged,
+    CertificateChanged,
     InferenceChanged,
 }
 
@@ -127,6 +131,7 @@ impl ChangeKind {
             Self::IpChanged => "ip_changed",
             Self::MacChanged => "mac_changed",
             Self::HostnameChanged => "hostname_changed",
+            Self::CertificateChanged => "certificate_changed",
             Self::InferenceChanged => "inference_changed",
         }
     }
@@ -281,6 +286,26 @@ pub fn detect_changes(
             });
         }
 
+        let previous_certificates = sorted_set(&previous_snapshot.tls_certificates);
+        let current_certificates = sorted_set(&current_snapshot.tls_certificates);
+        if previous_certificates != current_certificates {
+            events.push(DeviceChange {
+                session_id: context.current_session_id,
+                device_id: *device_id,
+                kind: ChangeKind::CertificateChanged,
+                summary: format!(
+                    "TLS certificates changed from {} to {}",
+                    addresses_label(&previous_snapshot.tls_certificates),
+                    addresses_label(&current_snapshot.tls_certificates)
+                ),
+                details: json!({
+                    "previous": previous_snapshot.tls_certificates,
+                    "current": current_snapshot.tls_certificates,
+                }),
+                observed_at_ms: context.observed_at_ms,
+            });
+        }
+
         let previous_inferences = inference_map(&previous_snapshot.inferences);
         let current_inferences = inference_map(&current_snapshot.inferences);
         for property in [
@@ -381,6 +406,7 @@ mod tests {
             ips: ips.iter().map(|value| value.to_string()).collect(),
             macs: macs.iter().map(|value| value.to_string()).collect(),
             hostnames: hostnames.iter().map(|value| value.to_string()).collect(),
+            tls_certificates: Vec::new(),
             inferences: vec![InferenceSnapshot {
                 property: Property::Manufacturer,
                 value: manufacturer.map(|value| json!(value)),
@@ -465,6 +491,18 @@ mod tests {
         assert!(kinds.contains(&ChangeKind::MacChanged));
         assert!(kinds.contains(&ChangeKind::HostnameChanged));
         assert!(kinds.contains(&ChangeKind::InferenceChanged));
+    }
+
+    #[test]
+    fn detects_certificate_rotation() {
+        let mut previous = snapshot(1, &["192.168.1.10"], &[], &[], None);
+        previous.tls_certificates = vec!["aa".repeat(32)];
+        let mut current = snapshot(1, &["192.168.1.10"], &[], &[], None);
+        current.tls_certificates = vec!["bb".repeat(32)];
+        let events = detect_changes(&context(false), &[previous], &[current]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ChangeKind::CertificateChanged);
+        assert!(events[0].summary.contains("TLS certificates changed"));
     }
 
     #[test]

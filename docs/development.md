@@ -315,7 +315,7 @@ Deliverables implemented:
 - Device history across recorded sessions.
 - Logical segment grouping from recorded IP prefixes, with longest-prefix matching.
 - Derived `new_device`, `not_observed`, `ip_changed`, `mac_changed`,
-  `hostname_changed`, and `inference_changed` events.
+  `hostname_changed`, `certificate_changed`, and `inference_changed` events.
 - Scope-aware comparison: same interface and target, completed or partial sessions only.
 - `not_observed` wording and partial-scan caveats; absence is never reported as offline.
 - Search/filter by text, segment, and staleness; overridable stale threshold.
@@ -420,6 +420,10 @@ Implemented in current slice:
 - Device search/filter input applied across list views, sort-order toggle, stale-only
   toggle, keyboard navigation, scrolling, refresh, and explicit stale/unknown/change
   presentation with evidence-based notes.
+- Monitoring event selection (↑↓) with a detail pane showing the full event payload.
+- Render tests with Ratatui's `TestBackend` cover the certificate identity and TLS
+  service detail lines, plus certificate-change details in the history and monitoring
+  views.
 
 Remaining Phase 7 work:
 

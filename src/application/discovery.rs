@@ -1077,10 +1077,22 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
 
     let mut services = Vec::new();
     let mut seen = HashSet::new();
+    let mut http_tls: BTreeMap<(Uuid, IpAddr, u16), ServiceRecord> = BTreeMap::new();
     for probe in probes {
         let Some(device_id) = ip_to_device.get(&probe.ip).copied() else {
             continue;
         };
+        match &probe.protocol {
+            Some(ProtocolObservation::Http(http)) => {
+                merge_http_service(&mut http_tls, device_id, probe, http);
+                continue;
+            }
+            Some(ProtocolObservation::Tls(tls)) => {
+                merge_tls_service(&mut http_tls, device_id, probe, tls);
+                continue;
+            }
+            _ => {}
+        }
         let service = match &probe.protocol {
             Some(ProtocolObservation::Service(service)) => ServiceRecord {
                 id: new_id(),
@@ -1146,53 +1158,8 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
                 }),
             },
             Some(ProtocolObservation::Netbios(_)) | None => continue,
-            Some(ProtocolObservation::Http(http)) => ServiceRecord {
-                id: new_id(),
-                device_id,
-                ip: probe.ip,
-                port: http.port,
-                transport: Transport::Tcp,
-                protocol: Some(if http.secure {
-                    "https".to_string()
-                } else {
-                    "http".to_string()
-                }),
-                product: None,
-                version: None,
-                banner: http.server.clone(),
-                tls: None,
-                source: Source::Http,
-                observed_at_ms: probe.observed_at_ms,
-                details: json!({
-                    "source_unit": http.source_unit,
-                    "status": http.status,
-                    "powered_by": http.powered_by,
-                    "location": http.location,
-                    "auth_scheme": http.auth_scheme,
-                }),
-            },
-            Some(ProtocolObservation::Tls(tls)) => ServiceRecord {
-                id: new_id(),
-                device_id,
-                ip: probe.ip,
-                port: tls.port,
-                transport: Transport::Tcp,
-                protocol: Some("tls".to_string()),
-                product: tls.subject_organization.clone(),
-                version: None,
-                banner: tls.subject.clone(),
-                tls: Some(tls.clone()),
-                source: Source::Tls,
-                observed_at_ms: probe.observed_at_ms,
-                details: json!({
-                    "source_unit": tls.source_unit,
-                    "version": tls.version,
-                    "alpn": tls.alpn,
-                    "issuer": tls.issuer,
-                    "dns_names": tls.dns_names,
-                    "self_signed": tls.self_signed,
-                }),
-            },
+            Some(ProtocolObservation::Http(_)) => continue,
+            Some(ProtocolObservation::Tls(_)) => continue,
         };
 
         let key = (
@@ -1208,6 +1175,8 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
         }
     }
 
+    services.extend(http_tls.into_values());
+
     services.sort_by(|left, right| {
         left.ip
             .cmp(&right.ip)
@@ -1215,6 +1184,88 @@ fn build_services(probes: &[HostProbe], devices: &[ResolvedDevice]) -> Vec<Servi
             .then_with(|| left.protocol.cmp(&right.protocol))
     });
     services
+}
+
+fn http_tls_entry(
+    records: &mut BTreeMap<(Uuid, IpAddr, u16), ServiceRecord>,
+    device_id: Uuid,
+    ip: IpAddr,
+    port: u16,
+    observed_at_ms: i64,
+) -> &mut ServiceRecord {
+    let record = records
+        .entry((device_id, ip, port))
+        .or_insert_with(|| ServiceRecord {
+            id: new_id(),
+            device_id,
+            ip,
+            port,
+            transport: Transport::Tcp,
+            protocol: None,
+            product: None,
+            version: None,
+            banner: None,
+            tls: None,
+            source: Source::Tls,
+            observed_at_ms,
+            details: json!({}),
+        });
+    record.observed_at_ms = record.observed_at_ms.min(observed_at_ms);
+    record
+}
+
+fn merge_http_service(
+    records: &mut BTreeMap<(Uuid, IpAddr, u16), ServiceRecord>,
+    device_id: Uuid,
+    probe: &HostProbe,
+    http: &crate::domain::HttpObservation,
+) {
+    let record = http_tls_entry(
+        records,
+        device_id,
+        probe.ip,
+        http.port,
+        probe.observed_at_ms,
+    );
+    record.protocol = Some(if http.secure { "https" } else { "http" }.to_string());
+    record.source = Source::Http;
+    if http.server.is_some() {
+        record.banner = http.server.clone();
+    }
+    record.details["http"] = json!({
+        "source_unit": http.source_unit,
+        "status": http.status,
+        "powered_by": http.powered_by,
+        "location": http.location,
+        "auth_scheme": http.auth_scheme,
+    });
+}
+
+fn merge_tls_service(
+    records: &mut BTreeMap<(Uuid, IpAddr, u16), ServiceRecord>,
+    device_id: Uuid,
+    probe: &HostProbe,
+    tls: &crate::domain::TlsObservation,
+) {
+    let record = http_tls_entry(records, device_id, probe.ip, tls.port, probe.observed_at_ms);
+    if record.protocol.is_none() {
+        record.protocol = Some("tls".to_string());
+    }
+    record.tls = Some(tls.clone());
+    if record.banner.is_none() {
+        record.banner = tls.subject.clone();
+    }
+    if record.product.is_none() {
+        record.product = tls.subject_organization.clone();
+    }
+    record.details["tls"] = json!({
+        "source_unit": tls.source_unit,
+        "version": tls.version,
+        "alpn": tls.alpn,
+        "issuer": tls.issuer,
+        "dns_names": tls.dns_names,
+        "self_signed": tls.self_signed,
+    });
 }
 
 fn upnp_location_port(location: &str) -> u16 {
@@ -1469,6 +1520,75 @@ mod tests {
         ];
         let services = super::build_services(&probes, std::slice::from_ref(&device));
         assert_eq!(services.len(), 1);
+    }
+
+    fn http_observation(
+        ip: IpAddr,
+        port: u16,
+        secure: bool,
+        server: &str,
+    ) -> crate::domain::HttpObservation {
+        crate::domain::HttpObservation {
+            port,
+            secure,
+            status: Some(200),
+            server: Some(server.to_string()),
+            powered_by: None,
+            location: None,
+            auth_scheme: None,
+            source_unit: format!("http:{ip}:{port}"),
+        }
+    }
+
+    fn tls_observation(ip: IpAddr, port: u16) -> crate::domain::TlsObservation {
+        crate::domain::TlsObservation {
+            port,
+            version: Some("TLSv1.3".to_string()),
+            alpn: Some("http/1.1".to_string()),
+            subject: Some("CN=device.example, O=Example Devices".to_string()),
+            issuer: Some("CN=device.example".to_string()),
+            subject_organization: Some("Example Devices".to_string()),
+            dns_names: vec!["device.example".to_string()],
+            not_before_ms: None,
+            not_after_ms: None,
+            sha256_fingerprint: Some("ab".repeat(32)),
+            self_signed: Some(true),
+            source_unit: format!("tls:{ip}:{port}"),
+        }
+    }
+
+    #[test]
+    fn merges_http_and_tls_into_one_service_per_port() {
+        let ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let device = device_for(ip);
+        let probes = vec![
+            HostProbe::tls(ip, tls_observation(ip, 443), 1_001),
+            HostProbe::http(ip, http_observation(ip, 443, true, "nginx/1.24.0"), 1_000),
+        ];
+        let services = super::build_services(&probes, std::slice::from_ref(&device));
+        assert_eq!(services.len(), 1);
+        let service = &services[0];
+        assert_eq!(service.port, 443);
+        assert_eq!(service.protocol.as_deref(), Some("https"));
+        assert_eq!(service.banner.as_deref(), Some("nginx/1.24.0"));
+        assert_eq!(service.source, Source::Http);
+        assert_eq!(service.observed_at_ms, 1_000);
+        let tls = service.tls.as_ref().unwrap();
+        assert_eq!(tls.subject_organization.as_deref(), Some("Example Devices"));
+        assert_eq!(service.details["http"]["status"], 200);
+        assert_eq!(service.details["tls"]["self_signed"], true);
+    }
+
+    #[test]
+    fn tls_only_service_keeps_tls_protocol_and_payload() {
+        let ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let device = device_for(ip);
+        let probes = vec![HostProbe::tls(ip, tls_observation(ip, 8443), 1_000)];
+        let services = super::build_services(&probes, std::slice::from_ref(&device));
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].protocol.as_deref(), Some("tls"));
+        assert_eq!(services[0].source, Source::Tls);
+        assert!(services[0].tls.is_some());
     }
 
     #[test]

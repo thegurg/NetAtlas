@@ -47,6 +47,7 @@ reported as not comparable rather than treated as a complete observation of the 
 | `ip_changed` | The set of addresses recorded for the device changed. |
 | `mac_changed` | The set of MAC addresses recorded for the device changed. |
 | `hostname_changed` | The set of hostnames recorded for the device changed. |
+| `certificate_changed` | The set of TLS certificate fingerprints recorded for the device changed (for example, after certificate rotation). |
 | `inference_changed` | One of the four inferred properties changed in value, status, unknown reason, or confidence. |
 
 A partial scan can miss devices because a provider failed. The report carries a note and

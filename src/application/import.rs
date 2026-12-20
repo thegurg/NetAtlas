@@ -470,6 +470,7 @@ mod tests {
             errors: vec![],
             device_count: 1,
         };
+        let certificate = "ef".repeat(32);
         let snapshot = crate::domain::DeviceSessionSnapshot {
             session_id: session.id,
             device_id: new_id(),
@@ -478,11 +479,14 @@ mod tests {
             ips: vec!["192.168.1.10".into()],
             macs: vec![],
             hostnames: vec![],
+            tls_certificates: vec![certificate.clone()],
             inferences: vec![],
         };
         source
             .import_session_bundle(&session, std::slice::from_ref(&snapshot), false)
             .unwrap();
+        let imported = source.load_session_snapshots(session.id).unwrap();
+        assert_eq!(imported[0].tls_certificates, vec![certificate.clone()]);
 
         // Give the device an identity record so the device section has work to do.
         let device_id = snapshot.device_id;

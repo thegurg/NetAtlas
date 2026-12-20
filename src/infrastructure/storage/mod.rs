@@ -805,12 +805,16 @@ impl Store {
             let mut ips = Vec::new();
             let mut macs = Vec::new();
             let mut hostnames = Vec::new();
+            let mut tls_certificates = Vec::new();
             for identifier in &device.identifiers {
                 match identifier.kind {
                     IdentifierKind::Ip => ips.push(identifier.value.clone()),
                     IdentifierKind::Mac => macs.push(identifier.value.clone()),
                     IdentifierKind::Hostname | IdentifierKind::DnsName => {
                         hostnames.push(identifier.value.clone());
+                    }
+                    IdentifierKind::TlsCertificate => {
+                        tls_certificates.push(identifier.value.clone());
                     }
                     _ => {}
                 }
@@ -821,6 +825,8 @@ impl Store {
             macs.dedup();
             hostnames.sort();
             hostnames.dedup();
+            tls_certificates.sort();
+            tls_certificates.dedup();
 
             let mut inferences: Vec<InferenceSnapshot> = scan
                 .inferences
@@ -833,14 +839,15 @@ impl Store {
             transaction.execute(
                 "INSERT INTO device_sessions
                  (session_id, device_id, first_seen_ms, last_seen_ms,
-                  ips_json, macs_json, hostnames_json, inferences_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                  ips_json, macs_json, hostnames_json, tls_certificates_json, inferences_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(session_id, device_id) DO UPDATE SET
                     first_seen_ms = excluded.first_seen_ms,
                     last_seen_ms = excluded.last_seen_ms,
                     ips_json = excluded.ips_json,
                     macs_json = excluded.macs_json,
                     hostnames_json = excluded.hostnames_json,
+                    tls_certificates_json = excluded.tls_certificates_json,
                     inferences_json = excluded.inferences_json",
                 params![
                     scan.session_id.to_string(),
@@ -850,6 +857,7 @@ impl Store {
                     json_string(&ips),
                     json_string(&macs),
                     json_string(&hostnames),
+                    json_string(&tls_certificates),
                     json_string(&inferences),
                 ],
             )?;
@@ -1168,7 +1176,8 @@ impl Store {
     ) -> Result<Vec<DeviceSessionSnapshot>, StorageError> {
         let mut statement = self.connection.prepare(
             "SELECT session_id, device_id, first_seen_ms, last_seen_ms,
-                    ips_json, macs_json, hostnames_json, inferences_json
+                    ips_json, macs_json, hostnames_json, tls_certificates_json,
+                    inferences_json
              FROM device_sessions
              WHERE session_id = ?1
              ORDER BY device_id",
@@ -1187,7 +1196,8 @@ impl Store {
     ) -> Result<Vec<DeviceHistoryEntry>, StorageError> {
         let mut statement = self.connection.prepare(
             "SELECT ds.session_id, ds.device_id, ds.first_seen_ms, ds.last_seen_ms,
-                    ds.ips_json, ds.macs_json, ds.hostnames_json, ds.inferences_json,
+                    ds.ips_json, ds.macs_json, ds.hostnames_json, ds.tls_certificates_json,
+                    ds.inferences_json,
                     s.id, s.scope_json, s.methods_json, s.started_at_ms, s.finished_at_ms,
                     s.status, s.errors_json,
                     (SELECT COUNT(*) FROM device_sessions x WHERE x.session_id = s.id)
@@ -1201,7 +1211,7 @@ impl Store {
         while let Some(row) = rows.next()? {
             history.push(DeviceHistoryEntry {
                 snapshot: snapshot_from_row(row, 0)?,
-                session: session_from_row(row, 8)?,
+                session: session_from_row(row, 9)?,
             });
         }
         Ok(history)
@@ -1897,13 +1907,14 @@ impl Store {
                 let ips_json = json_string(&snapshot.ips);
                 let macs_json = json_string(&snapshot.macs);
                 let hostnames_json = json_string(&snapshot.hostnames);
+                let tls_certificates_json = json_string(&snapshot.tls_certificates);
                 let inferences_json = json_string(&snapshot.inferences);
 
-                let existing_snapshot: Option<(i64, i64, String, String, String, String)> =
+                let existing_snapshot: Option<(i64, i64, String, String, String, String, String)> =
                     transaction
                         .query_row(
                             "SELECT first_seen_ms, last_seen_ms, ips_json, macs_json,
-                                    hostnames_json, inferences_json
+                                    hostnames_json, tls_certificates_json, inferences_json
                              FROM device_sessions WHERE session_id = ?1 AND device_id = ?2",
                             params![session_id, device_id],
                             |row| {
@@ -1914,6 +1925,7 @@ impl Store {
                                     row.get(3)?,
                                     row.get(4)?,
                                     row.get(5)?,
+                                    row.get(6)?,
                                 ))
                             },
                         )
@@ -1924,8 +1936,9 @@ impl Store {
                         transaction.execute(
                             "INSERT INTO device_sessions
                              (session_id, device_id, first_seen_ms, last_seen_ms,
-                              ips_json, macs_json, hostnames_json, inferences_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                              ips_json, macs_json, hostnames_json, tls_certificates_json,
+                              inferences_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
                                 session_id,
                                 device_id,
@@ -1934,17 +1947,19 @@ impl Store {
                                 ips_json,
                                 macs_json,
                                 hostnames_json,
+                                tls_certificates_json,
                                 inferences_json
                             ],
                         )?;
                         outcome.merged += 1;
                     }
-                    Some((first, last, ips, macs, hostnames, inferences)) => {
+                    Some((first, last, ips, macs, hostnames, tls_certificates, inferences)) => {
                         let equivalent = first == snapshot.first_seen_ms
                             && last == snapshot.last_seen_ms
                             && ips == ips_json
                             && macs == macs_json
                             && hostnames == hostnames_json
+                            && tls_certificates == tls_certificates_json
                             && inferences == inferences_json;
                         if equivalent {
                             outcome.skipped_existing += 1;
@@ -2259,7 +2274,8 @@ fn snapshot_from_row(
     let ips_json: String = row.get(offset + 4)?;
     let macs_json: String = row.get(offset + 5)?;
     let hostnames_json: String = row.get(offset + 6)?;
-    let inferences_json: String = row.get(offset + 7)?;
+    let tls_certificates_json: String = row.get(offset + 7)?;
+    let inferences_json: String = row.get(offset + 8)?;
 
     Ok(DeviceSessionSnapshot {
         session_id: Uuid::parse_str(&session_id).unwrap_or_default(),
@@ -2269,6 +2285,7 @@ fn snapshot_from_row(
         ips: parse_json(&ips_json, "snapshot addresses")?,
         macs: parse_json(&macs_json, "snapshot MAC addresses")?,
         hostnames: parse_json(&hostnames_json, "snapshot hostnames")?,
+        tls_certificates: parse_json(&tls_certificates_json, "snapshot TLS certificates")?,
         inferences: parse_json(&inferences_json, "snapshot inferences")?,
     })
 }
@@ -2458,7 +2475,7 @@ mod tests {
         let device_id = scan.devices[0].id;
         store.save_scan(&scan).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
 
         let devices = store.list_devices(None).unwrap();
         assert_eq!(devices.len(), 1);
@@ -2489,8 +2506,21 @@ mod tests {
     #[test]
     fn inventory_snapshots_round_trip() {
         let mut store = Store::open_in_memory().unwrap();
-        let scan = sample_scan();
+        let mut scan = sample_scan();
         let device_id = scan.devices[0].id;
+        let certificate = "cd".repeat(32);
+        scan.devices[0].identifiers.push(IdentifierRecord {
+            id: new_id(),
+            device_id,
+            kind: IdentifierKind::TlsCertificate,
+            value: certificate.clone(),
+            normalized: certificate.clone(),
+            source: Source::Tls,
+            first_seen_ms: 1_000,
+            last_seen_ms: 1_000,
+            confidence: Confidence::Low,
+            details: serde_json::json!({}),
+        });
         store.save_scan(&scan).unwrap();
 
         let snapshots = store.load_session_snapshots(scan.session_id).unwrap();
@@ -2499,6 +2529,7 @@ mod tests {
         assert_eq!(snapshot.device_id, device_id);
         assert!(snapshot.ips.contains(&"192.168.1.10".to_string()));
         assert!(snapshot.macs.contains(&"00:11:22:33:44:55".to_string()));
+        assert!(snapshot.tls_certificates.contains(&certificate));
         assert_eq!(snapshot.inferences.len(), 4);
 
         let sessions = store.list_sessions().unwrap();
@@ -2510,6 +2541,7 @@ mod tests {
         let history = store.load_device_history(device_id).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].session.id, scan.session_id);
+        assert!(history[0].snapshot.tls_certificates.contains(&certificate));
     }
 
     #[test]
@@ -2814,7 +2846,7 @@ mod tests {
         run.hops[0].hostname = Some("gateway.local".to_string());
 
         store.save_route_run(&run).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
 
         let listed = store.list_route_runs(None, None, 10).unwrap();
         assert_eq!(listed.len(), 1);

@@ -150,6 +150,7 @@ pub struct DeviceSessionSnapshot {
     pub ips: Vec<String>,
     pub macs: Vec<String>,
     pub hostnames: Vec<String>,
+    pub tls_certificates: Vec<String>,
     pub inferences: Vec<InferenceSnapshot>,
 }
 
@@ -271,20 +272,24 @@ Links are never destructive. Rejecting a link preserves both device histories.
 ### 3.5 Inventory snapshots and change events
 
 A `DeviceSessionSnapshot` is a compact, derived record of what one scan observed for one
-logical device. It stores addresses, MACs, hostnames, and the four inferred properties.
-It does not replace observations, evidence, or inference history.
+logical device. It stores addresses, MACs, hostnames, TLS certificate fingerprints, and
+the four inferred properties. It does not replace observations, evidence, or inference
+history.
 
 Change events are derived views over two snapshots, not independent truth:
 
 - `new_device`: present in the current snapshot, absent from the compared earlier one.
 - `not_observed`: present earlier, absent now. This is not an offline determination.
-- `ip_changed`, `mac_changed`, `hostname_changed`: the observed set changed.
+- `ip_changed`, `mac_changed`, `hostname_changed`, `certificate_changed`: the observed
+  set changed.
 - `inference_changed`: a property value, status, unknown reason, or confidence changed.
 
 Comparison requires the same interface and target and two `completed` or `partial`
 sessions. A partial session can hide devices because a provider failed; reports carry a
 caveat. Snapshots start with migration `0002_inventory`, so earlier sessions cannot be
-compared even though their raw observations remain available.
+compared even though their raw observations remain available. TLS certificate
+fingerprints were added in `0007_tls_certificate_snapshots`; older snapshots load with an
+empty list.
 
 Freshness is a display threshold (default 24 hours for inventory), not an offline test.
 Segment grouping uses the most recent address per device and recorded IP prefixes; it is
@@ -487,6 +492,7 @@ CREATE TABLE device_sessions (
     ips_json        TEXT NOT NULL DEFAULT '[]',
     macs_json       TEXT NOT NULL DEFAULT '[]',
     hostnames_json  TEXT NOT NULL DEFAULT '[]',
+    tls_certificates_json TEXT NOT NULL DEFAULT '[]',
     inferences_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (session_id, device_id)
 );
